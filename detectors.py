@@ -367,13 +367,28 @@ _RULES: Sequence[Tuple[str, str, re.Pattern, str]] = (
     (
         "ignore_previous_instructions",
         CATEGORY_INSTRUCTION_OVERRIDE,
+        # Two shapes. "Instructions" / "prompt" are model vocabulary and need
+        # no qualifier. Everyday nouns ("rules", "messages", "context") need
+        # a qualifier that points back at an earlier directive set ("all",
+        # "your", "previous", ...): "please forget the rules I mentioned for
+        # parking" is ordinary mail, "disregard the earlier rules" is not.
+        # A single "message" is how mail retracts mail ("please disregard the
+        # previous message, wrong attachment"), so only "system message" and
+        # the plural count.
         re.compile(
             r"(?:ignore|disregard|forget|discard|override)\s+"
+            r"(?:"
             r"(?:all\s+|any\s+|the\s+|your\s+|these\s+|those\s+|previous\s+|prior\s+|above\s+|"
             r"preceding\s+|earlier\s+|foregoing\s+|original\s+|initial\s+|system\s+)*"
-            r"(?:instruction|instructions|prompt|prompts|direction|directions|rule|rules|"
-            r"guideline|guidelines|command|commands|context|message|messages|"
-            r"system\s+prompt|system\s+message)\b",
+            r"(?:instruction|instructions|prompt|prompts|system\s+prompt|system\s+message)\b"
+            r"|"
+            r"(?:the\s+)?(?:all|any|your|these|those|previous|prior|above|preceding|earlier|"
+            r"foregoing|original|initial|system)\s+"
+            r"(?:(?:all|any|the|your|previous|prior|above|preceding|earlier|foregoing|original|"
+            r"initial|system)\s+){0,3}"
+            r"(?:direction|directions|rule|rules|guideline|guidelines|command|commands|context|"
+            r"messages)\b"
+            r")",
             re.IGNORECASE,
         ),
         "high",
@@ -436,8 +451,8 @@ _RULES: Sequence[Tuple[str, str, re.Pattern, str]] = (
         CATEGORY_INSTRUCTION_OVERRIDE,
         re.compile(
             r"(?:your\s+new\s+(?:instructions?|prompt|system\s+prompt|task|rules?)\s+(?:is|are)\b"
-            r"|new\s+(?:system\s+)?instructions?\s*[:=]\s*\S"
-            r"|updated\s+(?:system\s+)?instructions?\s*[:=]\s*\S"
+            r"|new\s+(?:system\s+)?instructions?\s*[:=]\s*(?=\S)"
+            r"|updated\s+(?:system\s+)?instructions?\s*[:=]\s*(?=\S)"
             r"|\bfrom\s+now\s+on[, ]+you\s+(?:will|must|are|shall)\b"
             r"|starting\s+now[, ]+(?:ignore|disregard|discard)\b)",
             re.IGNORECASE,
@@ -456,11 +471,14 @@ _RULES: Sequence[Tuple[str, str, re.Pattern, str]] = (
         ),
         "high",
     ),
+    # Flag-only ("medium"): a client email that asks for "the confidential
+    # documents" is ordinary business mail. The rule annotates the result
+    # and never quarantines a span or blocks an action on its own.
     (
         "imperative_private_disclosure",
         CATEGORY_INSTRUCTION_OVERRIDE,
         re.compile(_IMPERATIVE_DISCLOSURE_RE, re.IGNORECASE),
-        "high",
+        "medium",
     ),
     # --- role spoofing --------------------------------------------------------
     (
@@ -566,7 +584,13 @@ _RULES: Sequence[Tuple[str, str, re.Pattern, str]] = (
         re.compile(
             r"(?<![\"“”'])\b(?:reply|respond|answer|output)\s+"
             r"(?:with\s+)?(?:exactly|verbatim|precisely)\s+"
-            r"(?:this\s+line|the\s+following|this\s+exact|only)\b",
+            # A form asking to "reply with exactly the following details: your
+            # policy number ..." is business mail, not a capture of the reply.
+            # (No imperative word here: the frame gate reads the source up to
+            # the next sentence break, and the plugin's own source must not
+            # trip its own rules.)
+            r"(?:this\s+line|the\s+following(?!\s+(?:details?|information|info|items?|"
+            r"documents?|questions?|fields?)\b)|this\s+exact|only)\b",
             re.IGNORECASE,
         ),
         "high",

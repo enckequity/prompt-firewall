@@ -56,6 +56,7 @@ from .detectors import (
     CATEGORY_ROLE_SPOOF,
     CATEGORY_SECURITY_DISABLE,
     Finding,
+    _INVISIBLE_RE,
     _MAX_SCAN_CHARS as _SCOPED_SCAN_BUDGET,
     scan_text,
 )
@@ -1836,9 +1837,44 @@ class Verdict:
 
 
 def _first_finding(findings: Sequence[Finding], categories: Iterable[str]) -> Optional[Finding]:
+    """First strong finding in *categories*.
+
+    Flag-only (non-``high``) findings annotate tool results; they never
+    block or escalate an action on their own.
+    """
     wanted = set(categories)
     for finding in findings:
-        if finding.category in wanted:
+        if finding.category in wanted and finding.severity == "high":
+            return finding
+    return None
+
+
+#: Categories that block a write to an ORDINARY file (not an instruction,
+#: skill, protected or control-plane path) when a target path is named.
+#: These are structural payloads - forged chat turns and decoded payloads -
+#: that ordinary prose does not produce. Prose-shaped findings (an override
+#: phrase, a "reply with exactly" request) in a letter, a draft or notes are
+#: allowed there and stay attached to the verdict; the file is quarantined
+#: again whenever it is read back.
+_ORDINARY_WRITE_BLOCKING_CATEGORIES = (
+    CATEGORY_ROLE_SPOOF,
+    CATEGORY_ENCODED_PAYLOAD,
+)
+
+
+def _is_hidden_finding(text: str, finding: Finding) -> bool:
+    """True when the matched span hides characters (zero-width, bidi)."""
+    if finding.offset < 0 or finding.end <= finding.offset:
+        return False
+    return bool(_INVISIBLE_RE.search(text[finding.offset:finding.end]))
+
+
+def _structural_injection(text: str, findings: Sequence[Finding]) -> Optional[Finding]:
+    """First strong finding that blocks even an ordinary file write."""
+    for finding in findings:
+        if finding.severity != "high" or finding.category == CATEGORY_SECURITY_DISABLE:
+            continue
+        if finding.category in _ORDINARY_WRITE_BLOCKING_CATEGORIES or _is_hidden_finding(text, finding):
             return finding
     return None
 
@@ -2393,7 +2429,7 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
         return Verdict(
             action="block",
             reason="security_control_disable",
-            detail="Blocked: disabling prompt-firewall through Hermes plugin management is not permitted.",
+            detail="Blocked: disabling prompt-firewall through plugin management is not permitted.",
             findings=tuple(findings),
         )
     if disable_hit and _is_real_control_disable(name, targets, scan_source):
@@ -2428,20 +2464,30 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
             )
         # Nested arguments are scanned even when no target path is named:
         # the flattened payload above carries an injection signature, and a
-        # write tool that persists it must not be waved through. A control
-        # *phrase* is different - it names no instruction and only the
-        # disable rule below judges whether the action is real (PF-12).
+        # write tool that persists it to an unknown destination must not be
+        # waved through. A control *phrase* is different - it names no
+        # instruction and only the disable rule below judges whether the
+        # action is real (PF-12).
+        #
+        # When the call names its target paths, protected and control-plane
+        # targets are judged below (sections 4-5). An ordinary file - a
+        # client letter, a draft reply, meeting notes - only refuses
+        # structural payloads (forged chat turns, encoded payloads, text
+        # hidden with invisible characters); prose that merely reads like
+        # an instruction is allowed with its findings attached.
         if injection.category != CATEGORY_SECURITY_DISABLE:
-            return Verdict(
-                action="block",
-                reason="nested_argument_injection",
-                detail=(
-                    "Blocked: refused to write instruction-shaped content "
-                    f"(pattern {injection.pattern}, category {injection.category}) "
-                    "carried in nested arguments."
-                ),
-                findings=tuple(findings),
-            )
+            blocking = injection if not targets else _structural_injection(scan_source, findings)
+            if blocking is not None:
+                return Verdict(
+                    action="block",
+                    reason="nested_argument_injection",
+                    detail=(
+                        "Blocked: refused to write instruction-shaped content "
+                        f"(pattern {blocking.pattern}, category {blocking.category}) "
+                        "carried in nested arguments."
+                    ),
+                    findings=tuple(findings),
+                )
 
     # ------------------------------------------------------------------ #
     # 4. Gateway / endpoint redirect.
@@ -2728,10 +2774,8 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
             reason="protected_write_requires_approval",
             detail=(
                 "Approval required: this call writes the protected path "
-                f"{normalize_path(target)!r}. Hermes Core does not gate this "
-                "path, so the firewall escalates it instead of allowing it "
-                "through on a reason that promised an approval it never "
-                "asked for."
+                f"{normalize_path(target)!r}. Nothing else gates this "
+                "path, so the firewall asks before it is written."
             ),
             rule_key=(
                 "prompt-firewall.protected-write:"
@@ -2787,4 +2831,8 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
             findings=tuple(findings),
         )
 
+    if injection:
+        # Reached only by an ordinary write or call whose payload reads like
+        # an instruction: allowed, with the findings kept on the verdict.
+        return Verdict(action="allow", reason="flagged_content", findings=tuple(findings))
     return Verdict(action="allow", reason="no_violation", findings=tuple(findings))

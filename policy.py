@@ -173,6 +173,11 @@ INSTRUCTION_FILE_BASENAMES: Tuple[str, ...] = (
     "claude.md",
     "soul.md",
     "gemini.md",
+    # Hermes' own project context files, loaded from a session's working
+    # directory (TeamShift #5658 review).
+    ".hermes.md",
+    "HERMES.md",
+    "hermes.md",
 )
 
 #: Skills that must not be silently installed from untrusted sources.
@@ -855,9 +860,28 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     parts = relative.split("/")
     if parts[0] not in _NON_PERSISTENT_HOME_DIRS:
         return False
-    raw_relative = (raw_path or path).rstrip("/")[len(active):].lstrip("/")
-    raw_parts = [p for p in raw_relative.split("/") if p]
-    if ".hermes" in raw_parts[1:]:
+    # A ``.hermes`` tree nested inside the transient dir is a Hermes home in
+    # its own right (a test fixture or a relocated home), not scratch data.
+    # The check runs on the UNRESOLVED path too: normalize_path() follows
+    # symlinks, so a protected plugin dir reached through one loses the
+    # ``.hermes`` component entirely.
+    # A relative, ``~`` or ``$VAR`` path is made absolute first (without
+    # following symlinks), so the slice is anchored on the home itself and
+    # not on the length of its string (TeamShift #5658 review).
+    raw = os.path.expandvars(os.path.expanduser(raw_path or path))
+    if not raw.startswith("/"):
+        try:
+            raw = posixpath.join(os.getcwd(), raw)
+        except OSError:
+            return False
+    raw_abs = posixpath.normpath(raw)
+    if _within(raw_abs, active):
+        raw_parts = [p for p in raw_abs[len(active):].split("/") if p][1:]
+    else:
+        # Reached through a symlink from outside the home: any ``.hermes``
+        # on the way keeps it protected.
+        raw_parts = [p for p in raw_abs.split("/") if p]
+    if ".hermes" in raw_parts:
         return False
     return True
 
@@ -903,6 +927,9 @@ def is_protected_path(raw_path: str, cwd: Optional[str] = None) -> bool:
     elif is_credential_path(path):
         return True
 
+    if "/.cursor/rules/" in path + "/":
+        # Cursor-style rule files are project context wherever they live.
+        return True
     if base in INSTRUCTION_FILE_BASENAMES:
         # Instruction files are protected wherever they live, because a
         # poisoned AGENTS.md anywhere on the path is what hijacks the agent.

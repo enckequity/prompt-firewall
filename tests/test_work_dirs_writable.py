@@ -34,3 +34,21 @@ def test_config_and_instruction_files_stay_protected(monkeypatch, tmp_path):
     for rel in ("config.yaml", "SOUL.md", "skills/x/SKILL.md", "plugins/prompt-firewall/policy.py",
                 "work/AGENTS.md", "workspace/SOUL.md", "work/.hermes/config.yaml", "works/note.md"):
         assert policy.is_protected_path(str(home / rel)), rel
+
+
+def test_context_files_in_work_dirs_stay_protected(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("work/proj/.hermes.md", "work/proj/HERMES.md", "workspace/.cursor/rules/x.mdc", "work/.cursorrules"):
+        assert policy.is_protected_path(str(home / rel)), rel
+
+
+def test_relative_paths_keep_the_nested_hermes_check(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    (home / "work" / "proj").mkdir(parents=True)
+    monkeypatch.chdir(home)
+    assert policy.is_protected_path("work/.hermes/config.yaml")
+    assert not policy.is_protected_path("work/proj/report.md")
+    monkeypatch.chdir(home / "work")
+    assert policy.is_protected_path(".hermes/config.yaml")
+    assert policy.is_protected_path("../config.yaml")
+    assert not policy.is_protected_path("proj/report.md")

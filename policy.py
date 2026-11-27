@@ -778,12 +778,20 @@ def _protected_alias_roots() -> Tuple[str, ...]:
 #: persistent configuration. A write here is not a persistence risk, so it is
 #: excluded from protected-path matching even though it lives under a
 #: protected root.
+#: ``work`` and ``workspace`` are the agent's own working files (reports,
+#: drafts, previews); nothing loads configuration or instructions from them.
+#: Gating them made every card and scheduled job that saves its result stop on
+#: an approval nobody can give from there (TeamShift #5658). Instruction files
+#: (AGENTS.md, SOUL.md, ...) and credential files inside them stay protected by
+#: their basename, and a nested ``.hermes`` tree is still a Hermes home.
 _NON_PERSISTENT_HOME_DIRS: Tuple[str, ...] = (
     "cache",
     "logs",
     "sessions",
     "state",
     "tmp",
+    "work",
+    "workspace",
 )
 
 

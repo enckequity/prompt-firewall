@@ -48,3 +48,16 @@ def test_vault_fill_is_a_known_tool_and_not_a_write(monkeypatch, tmp_path):
     assert verdict.action == "allow", verdict
     other = policy.evaluate_tool_call("some_new_tool", {"path": str(home / "config.yaml"), "content": "x"})
     assert other.action != "allow"
+
+
+def test_vault_command_string_write_to_protected_path_still_asks(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    verdict = policy.evaluate_tool_call("browser_vault", {"command": f"echo x > {home}/config.yaml"})
+    assert verdict.action != "allow", verdict
+
+
+def test_traversal_and_context_files_in_workspace_stay_protected(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("kanban/workspaces/../config.yaml", "kanban/workspaces/c1/../../config.yaml",
+                "kanban/workspaces/c1/SOUL.md", "kanban/workspaces/c1/CLAUDE.md"):
+        assert policy.is_protected_path(str(home / rel)), rel

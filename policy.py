@@ -2631,7 +2631,7 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     #     instead of a silent allow.
     # ------------------------------------------------------------------ #
     if name in EXEC_TOOLS or (
-        name not in KNOWN_TOOLS and _has_exec_payload(args)
+        (name not in KNOWN_TOOLS or name in VAULT_AUTOFILL_TOOLS) and _has_exec_payload(args)
     ):
         write_targets = extract_exec_write_destinations(name, args)
         protected_exec = [
@@ -2665,7 +2665,7 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
                     ),
                     findings=tuple(findings),
                 )
-            if name not in KNOWN_TOOLS:
+            if name not in KNOWN_TOOLS or name in VAULT_AUTOFILL_TOOLS:
                 return Verdict(
                     action="approve",
                     reason="protected_write_requires_verification",

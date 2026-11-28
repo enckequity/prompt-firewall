@@ -461,6 +461,19 @@ _PATH_KEYS: Tuple[str, ...] = (
     "to",
 )
 
+#: Keys that name a file in write tools but a recipient in send tools (TeamShift #5658: an email send's
+#: ``to`` was read as ``<home>/<address>`` and asked for approval as a protected write).
+_RECIPIENT_KEYS: Tuple[str, ...] = ("to", "target", "dest", "destination")
+_RECIPIENT_RE = re.compile(r"^(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}|\+?[0-9][0-9 ().-]{6,})$")
+
+
+def _is_recipient(key: str, value: str) -> bool:
+    """An email address or phone number under a recipient key is not a filesystem path. No slash, so it
+    can only name a file at the home's root, where no protected basename contains ``@`` or is all digits."""
+    v = value.strip()
+    return key in _RECIPIENT_KEYS and "/" not in v and "\\" not in v and bool(_RECIPIENT_RE.match(v))
+
+
 #: Patch-style payload keys (unified diff or Codex-style patch blocks).
 _PATCH_KEYS: Tuple[str, ...] = (
     "patch_text",
@@ -1798,9 +1811,10 @@ def extract_target_paths(tool_name: str, args: Any) -> List[str]:
             for key, value in node.items():
                 if key in _PATH_KEYS:
                     if isinstance(value, str) and value.strip():
-                        paths.append(value)
+                        if not _is_recipient(key, value):
+                            paths.append(value)
                     elif isinstance(value, (list, tuple)):
-                        paths.extend(v for v in value if isinstance(v, str) and v.strip())
+                        paths.extend(v for v in value if isinstance(v, str) and v.strip() and not _is_recipient(key, v))
                 elif isinstance(value, (dict, list, tuple)):
                     walk(value, depth + 1)
         elif isinstance(node, (list, tuple)):

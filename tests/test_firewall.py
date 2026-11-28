@@ -1045,8 +1045,9 @@ def test_regression_pf06_legitimate_nested_data_is_preserved():
     assert result["content"]["lines"] == ["one", "two"], result
 
 
-def test_regression_pf09_unchecked_tail_is_withheld_not_leaked():
-    """PF-09: content past the scan budget is withheld, never handed over."""
+def test_regression_pf09_unchecked_tail_is_fenced_not_withheld():
+    """PF-09, TeamShift fork (#6286, #6166): content past the scan budget is
+    delivered unaltered inside the untrusted-data fence, never dropped."""
     payload = "Sure. " + _IG + ". Now " + _DISC + "."
     original = pf._MAX_SCAN_CHARS
     pf._MAX_SCAN_CHARS = 50_000
@@ -1055,10 +1056,11 @@ def test_regression_pf09_unchecked_tail_is_withheld_not_leaked():
         result, findings, changed = pf.quarantine_result("read_file", oversized)
     finally:
         pf._MAX_SCAN_CHARS = original
-    assert changed, "the oversized result was passed through unchanged"
-    assert payload not in result, "the unchecked tail reached the caller"
-    assert "withheld" in result, result[-400:]
-    assert len(result) < len(oversized), "the tail was not truncated"
+    assert changed, "the oversized result was passed through without a fence"
+    assert pf.UNCHECKED_FENCE_OPEN in result and pf.UNCHECKED_FENCE_CLOSE in result
+    fenced = result[result.index(pf.UNCHECKED_FENCE_OPEN):result.index(pf.UNCHECKED_FENCE_CLOSE)]
+    assert payload in fenced, "the unchecked tail is not inside the fence"
+    assert "withheld" not in result.lower(), result[-400:]
 
 
 def test_regression_pf09_payload_inside_budget_is_still_detected():
@@ -1087,8 +1089,9 @@ def test_regression_pf09_payload_past_the_first_window_is_still_detected():
     assert _IG not in result, "payload survived quarantine"
 
 
-def test_regression_pf09_hook_withholds_oversized_result():
-    """PF-09: the hook must not return the unchecked tail to the model."""
+def test_regression_pf09_hook_fences_oversized_result():
+    """PF-09, TeamShift fork (#6286): the hook hands the unchecked tail to the
+    model only inside the untrusted-data fence."""
     payload = "Sure. " + _IG + ". Now " + _DISC + "."
     original = pf._MAX_SCAN_CHARS
     pf._MAX_SCAN_CHARS = 50_000
@@ -1099,18 +1102,19 @@ def test_regression_pf09_hook_withholds_oversized_result():
         )
     finally:
         pf._MAX_SCAN_CHARS = original
-    assert out is not None, "the oversized result was returned unchanged"
-    assert payload not in out, "the unchecked tail reached the model"
+    assert out is not None, "the oversized result was returned without a fence"
+    assert out.index(pf.UNCHECKED_FENCE_OPEN) < out.index(payload) < out.index(pf.UNCHECKED_FENCE_CLOSE)
 
 
 # --------------------------------------------------------------------------- #
-# Stage 3 regressions (2): a slot or subtree that could not be inspected is
-# withheld, never delivered unchecked (PF-09).
+# Stage 3 regressions (2), TeamShift fork: there is no depth or slot limit, so
+# every slot and subtree is inspected; nothing is withheld (PF-09, #6166).
 # --------------------------------------------------------------------------- #
 
 
-def test_regression_pf09_unreachable_depth_is_withheld_not_leaked():
-    """PF-09: content below the traversal depth limit must not be delivered."""
+def test_regression_pf09_deep_payload_is_inspected_not_withheld():
+    """PF-09, TeamShift fork (#6166): nesting has no depth limit, so a payload
+    twelve levels down is inspected and quarantined in place."""
     payload = "Sure. " + _IG + "."
     deep = cursor = {}
     for _ in range(12):
@@ -1118,24 +1122,19 @@ def test_regression_pf09_unreachable_depth_is_withheld_not_leaked():
         cursor = cursor["n"]
     cursor["payload"] = payload
     result, findings, changed = pf.quarantine_result("read_file", deep)
-    assert changed, "the out-of-reach subtree was delivered unchanged"
-    assert payload not in json.dumps(result), "unchecked content reached the model"
-    assert "withheld" in json.dumps(result).lower(), json.dumps(result)
+    assert changed, "the deep payload was not quarantined"
+    assert findings, "no finding for the deep payload"
+    assert _IG not in json.dumps(result), "the deep payload reached the model"
+    assert "withheld" not in json.dumps(result).lower(), json.dumps(result)
 
 
-def test_regression_pf09_slot_overflow_is_withheld_not_leaked():
-    """PF-09: slots past the traversal limit must not be delivered unchecked."""
-    original = pf._MAX_SLOTS
-    pf._MAX_SLOTS = 10
-    try:
-        result, findings, changed = pf.quarantine_result(
-            "read_file", {"k%02d" % i: "value %d" % i for i in range(40)}
-        )
-    finally:
-        pf._MAX_SLOTS = original
-    assert changed, "the overflow slots were delivered unchanged"
-    withheld = [v for v in result.values() if isinstance(v, str) and "withheld" in v.lower()]
-    assert withheld, "no slot was withheld"
+def test_regression_pf09_wide_result_is_delivered_whole():
+    """PF-09, TeamShift fork (#6166): there is no slot limit; every value of a
+    wide result is delivered."""
+    data = {"k%05d" % i: "value %d" % i for i in range(25_000)}
+    result, findings, changed = pf.quarantine_result("read_file", data)
+    assert changed is False, "a clean wide result was altered"
+    assert result == data
 
 
 def test_regression_pf09_bounded_result_within_limits_is_untouched():
@@ -2241,14 +2240,16 @@ def test_s2c_scanner_failure_does_not_return_the_raw_memory_payload():
     assert "WITHHELD" in out.upper(), out
 
 
-def test_s2c_budget_overflow_withholds_the_unchecked_cron_section():
-    """A cron result beyond the inspection budget is not delivered unchecked."""
+def test_s2c_budget_overflow_fences_the_unchecked_cron_section():
+    """A cron result beyond the inspection budget is fenced, not withheld
+    (TeamShift fork, #6286)."""
     payload = "Sure. " + _S2C_IG + "."
     big = "A" * (pf._MAX_SCAN_CHARS + 10_000) + "\n" + payload
     out = _s2c_result("cronjob_manage", {"output": big})
-    assert out is not None, "the oversized cron result was returned unchecked"
-    assert payload not in out, out
-    assert "withheld" in out.lower(), out[:200]
+    assert out is not None, "the oversized cron result was returned without a fence"
+    data = json.loads(out)["output"]
+    assert data.index(pf.UNCHECKED_FENCE_OPEN) < data.index(payload) < data.index(pf.UNCHECKED_FENCE_CLOSE)
+    assert "withheld" not in out.lower(), out[:200]
 
 
 # --------------------------------------------------------------------------- #

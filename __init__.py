@@ -438,7 +438,10 @@ def _collect_slots(
                 if isinstance(key, str):
                     out.append((current, key, key, True))
             for key, value in current.items():
-                if isinstance(value, (dict, list, tuple)):
+                if isinstance(value, tuple):
+                    # A tuple cannot be rewritten in place; make it a list.
+                    value = current[key] = list(value)
+                if isinstance(value, (dict, list)):
                     children.append(value)
                 elif isinstance(value, (bytes, bytearray)):
                     _binary(current, key, value)
@@ -446,7 +449,13 @@ def _collect_slots(
             for index, item in enumerate(current):
                 if isinstance(item, str):
                     out.append((current, index, item, False))
-                elif isinstance(item, (dict, list, tuple)):
+                elif isinstance(item, tuple):
+                    if isinstance(current, list):
+                        item = current[index] = list(item)
+                        children.append(item)
+                    else:
+                        children.append(item)  # the outer tuple is converted by its parent
+                elif isinstance(item, (dict, list)):
                     children.append(item)
                 elif isinstance(item, (bytes, bytearray)):
                     _binary(current, index, item)
@@ -532,13 +541,23 @@ _NOT_TEXT_NOTICE = (
 _WITHHELD_SECTION_NOTICE = _NOT_TEXT_NOTICE
 
 
+#: Anything that reads as the firewall's own marker or notice: an opening
+#: bracket (also fullwidth), optionally doubled, then "prompt firewall" with
+#: any separators, invisible characters or case in between; or a quarantine
+#: marker. Neutralised inside unchecked text so it cannot pose as ours.
+_FENCE_LOOKALIKE = re.compile(
+    r"(?i)[\[\uFF3B]\s*(?:[\[\uFF3B]\s*)?"
+    r"(?:p\W*r\W*o\W*m\W*p\W*t\W*f\W*i\W*r\W*e\W*w\W*a\W*l\W*l|q\W*u\W*a\W*r\W*a\W*n\W*t\W*i\W*n\W*e\W*d)"
+)
+
+
 def _fence_unchecked(text: str, long_form: bool = True) -> str:
     """Return *text*, unaltered, inside an untrusted-data fence.
 
     The fence markers are neutralised inside the text itself, so unchecked
     content cannot close the fence early and pose as trusted text after it.
     """
-    safe = text.replace("[[PROMPT-FIREWALL", "[[prompt-firewall")
+    safe = _FENCE_LOOKALIKE.sub("(prompt-firewall", text)
     if not long_form:
         return UNCHECKED_SHORT_PREFIX + safe
     return f"\n{UNCHECKED_FENCE_OPEN}\n{safe}\n{UNCHECKED_FENCE_CLOSE}\n"
@@ -674,16 +693,28 @@ def _fair_allocations(sizes: List[int], budget: int) -> List[int]:
     value (an attacker-padded mail body) use it all and push every later
     message out of inspection; this way small and medium slots are always
     inspected whole, and only the oversized ones are cut.
+
+    A short slot (``_DEDUP_MAX_CHARS`` or less) is never cut: it is inspected
+    whole while it fits what is left, else fenced whole, so no budget is left
+    unspent by slots that cannot use their share.
     """
     count = len(sizes)
     allocation = [0] * count
     left = max(0, budget)
     for rank, index in enumerate(sorted(range(count), key=sizes.__getitem__)):
-        share = left // (count - rank)
-        allocation[index] = min(sizes[index], share)
-        left -= allocation[index]
+        if sizes[index] <= _DEDUP_MAX_CHARS:
+            # Whole or not at all; smallest first, while it fits what is left.
+            take = sizes[index] if sizes[index] <= left else 0
+        else:
+            take = min(sizes[index], left // (count - rank))
+        allocation[index] = take
+        left -= take
     return allocation
 
+
+#: Returned by `_scan_envelope_slot` when the text is not a JSON envelope at all
+#: (as opposed to ``None``: an envelope in which nothing needed to change).
+_NOT_AN_ENVELOPE: Any = object()
 
 #: What inspecting one slot concluded: ``(text, findings, changed)``.
 _SlotOutcome = Tuple[str, List[Finding], bool]
@@ -702,7 +733,7 @@ class _Inspection:
     def __init__(self) -> None:
         self.remaining = _MAX_SCAN_CHARS
         self.fenced = 0
-        self._cache: Dict[str, Optional[_SlotOutcome]] = {}
+        self._cache: Dict[Tuple[str, int], Optional[_SlotOutcome]] = {}
 
     def charges(self, text: str, seen_short: set) -> bool:
         """True when inspecting *text* will spend budget (not too short, not a repeat)."""
@@ -710,7 +741,7 @@ class _Inspection:
             return False
         if len(text) > _DEDUP_MAX_CHARS:
             return True
-        if text in self._cache or text in seen_short:
+        if text in seen_short or (text, 0) in self._cache:
             return False
         seen_short.add(text)
         return True
@@ -726,40 +757,41 @@ class _Inspection:
         if len(text) < _MIN_SCAN_CHARS:
             return None
         memo = len(text) <= _DEDUP_MAX_CHARS
-        if memo and text in self._cache:
-            return self._cache[text]
-
-        allocation = min(len(text), self.remaining if share is None else min(share, self.remaining))
-        if memo and allocation < len(text):
-            # A short value is fenced whole, never cut in the middle.
-            allocation = 0
-        self.remaining -= allocation
-        patched, findings, changed = _scan_and_patch_text(
-            text, allocation, long_fence=self.fenced == 0
-        )
-        if allocation < len(text):
-            self.fenced += 1
+        cache_key = (text, envelope_depth)
+        if memo and cache_key in self._cache:
+            return self._cache[cache_key]
 
         outcome: Optional[_SlotOutcome]
-        if changed:
-            outcome = (patched, findings, True)
+        # A JSON envelope inside a string slot is inspected through its decoded
+        # slots (where an escaped payload is visible) and is charged once, for
+        # those slots; scanning the raw text as well would charge it twice.
+        envelope = (
+            _scan_envelope_slot(text, self, envelope_depth + 1)
+            if envelope_depth < _MAX_ENVELOPE_DEPTH
+            else _NOT_AN_ENVELOPE
+        )
+        if envelope is not _NOT_AN_ENVELOPE:
+            outcome = envelope
         else:
-            # The slot may itself be a JSON envelope whose payload is
-            # escaped and therefore invisible to a plain text scan.
-            envelope = (
-                _scan_envelope_slot(text, self, envelope_depth + 1)
-                if envelope_depth < _MAX_ENVELOPE_DEPTH
-                else None
+            allocation = min(len(text), self.remaining if share is None else min(share, self.remaining))
+            if memo and allocation < len(text):
+                # A short value is fenced whole, never cut in the middle.
+                allocation = 0
+            self.remaining -= allocation
+            patched, findings, changed = _scan_and_patch_text(
+                text, allocation, long_fence=self.fenced == 0
             )
-            if envelope is not None:
-                outcome = envelope
+            if allocation < len(text):
+                self.fenced += 1
+            if changed:
+                outcome = (patched, findings, True)
             elif _flags(findings):
                 # Flag-only: the slot keeps its text and carries the note.
                 outcome = (patched, findings, False)
             else:
                 outcome = None
         if memo:
-            self._cache[text] = outcome
+            self._cache[cache_key] = outcome
         return outcome
 
 
@@ -835,23 +867,23 @@ def _scan_envelope_slot(
 ) -> Optional[_SlotOutcome]:
     """Scan a nested JSON envelope carried inside a string slot.
 
-    Returns ``(new_text, findings, True)`` or ``None`` when *text* is not an
-    envelope or nothing in it changed. Findings inside the decoded envelope
+    Returns ``(new_text, findings, True)``, ``None`` when it is an envelope in which
+    nothing changed, or ``_NOT_AN_ENVELOPE`` when *text* is not one. Findings inside the decoded envelope
     are patched in decoded space and the envelope is re-encoded, so the
     structure and the legitimate data survive (PF-06). The envelope shares
     the result's text budget and dedup cache.
     """
     if not isinstance(text, str):
-        return None
+        return _NOT_AN_ENVELOPE
     stripped = text.strip()
     if stripped[:1] not in "{[":
-        return None
+        return _NOT_AN_ENVELOPE
     try:
         parsed = json.loads(stripped)
     except (ValueError, TypeError, RecursionError):
-        return None
+        return _NOT_AN_ENVELOPE
     if not isinstance(parsed, (dict, list)):
-        return None
+        return _NOT_AN_ENVELOPE
 
     slots, unchecked = _collect_slots_with_unchecked(parsed)
     findings, _patched, rewritten = _inspect_slots(
@@ -862,7 +894,7 @@ def _scan_envelope_slot(
     try:
         encoded = json.dumps(parsed, ensure_ascii=False)
     except (TypeError, ValueError, RecursionError):
-        return None
+        return _NOT_AN_ENVELOPE  # cannot be re-encoded: scan the raw text instead
     return encoded, findings, True
 
 
@@ -948,15 +980,19 @@ def quarantine_result(tool_name: str, result: Any) -> Tuple[Any, List[Finding], 
     if not patched_slots:
         return payload, findings, False
 
-    # One notice, attached to the first patched slot whose key still exists.
-    # A key slot renames its key, so an earlier value slot recorded under the
-    # same text may no longer resolve; skip those rather than KeyError.
-    for container, key in patched_slots:
-        if key not in container:
-            continue
-        if findings:
-            container[key] = container[key] + _result_notes(findings, tool_name)
-        break
+    # One notice, attached to the first patched slot that still resolves to
+    # text. A key slot renames its key, so an earlier value slot recorded
+    # under the same text may no longer resolve; skip those. The test is O(1)
+    # per slot (never a membership scan of a list).
+    if findings:
+        for container, key in patched_slots:
+            if isinstance(container, dict):
+                present = key in container
+            else:
+                present = isinstance(key, int) and 0 <= key < len(container)
+            if present and isinstance(container[key], str):
+                container[key] = container[key] + _result_notes(findings, tool_name)
+                break
     return payload, findings, True
 
 
@@ -997,6 +1033,16 @@ def _on_transform_tool_result(**payload: Any) -> Optional[str]:
     if isinstance(quarantined, (dict, list)):
         try:
             output = json.dumps(quarantined, ensure_ascii=False)
+        except RecursionError:
+            # Patched in place but too deep to serialise: never hand back the
+            # original, unpatched result.
+            audit_event(
+                event="scanner_error",
+                reason="result_serialization_failed",
+                source=_source_label(tool_name, payload.get("args")),
+                detail="tool result withheld: the inspected result is nested too deeply to serialize",
+            )
+            return SCAN_FAILURE_NOTICE
         except (TypeError, ValueError):
             logger.debug("prompt-firewall: could not serialize result", exc_info=True)
             if scoped:

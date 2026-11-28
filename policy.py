@@ -825,6 +825,12 @@ _NON_PERSISTENT_HOME_DIRS: Tuple[str, ...] = (
     "tmp",
     "work",
     "workspace",
+    # Business-area folders the assistant saves its own files in (TeamShift #5663: paid-ads/build-sheets, ts-founding/run.command asked
+    # every time). A fixed list, not "any other folder": the first component is read literally, so a glob, brace or hardlink cannot reach
+    # state through an unlisted name, and a folder the stack loads from is never added here.
+    "paid-ads",
+    "ts-founding",
+    "growth",
 )
 
 #: Directories two levels down that are the same kind of scratch space: the

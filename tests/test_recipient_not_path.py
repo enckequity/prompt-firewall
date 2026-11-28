@@ -42,3 +42,14 @@ def test_file_names_under_recipient_keys_stay_targets():
         assert policy.extract_target_paths("write_file", {"to": value}) == [value], value
     # Other path keys never take the recipient exemption.
     assert policy.extract_target_paths("write_file", {"path": "pat@example.com"}) == ["pat@example.com"]
+
+
+def test_an_existing_entry_named_like_an_address_is_still_a_target(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    (home / "config.yaml").write_text("x: 1\n")
+    (home / "ops@corp.io").symlink_to(home / "config.yaml")
+    (home / "gone@corp.io").symlink_to(home / "missing.yaml")
+    assert policy.extract_target_paths("copy_file", {"destination": "ops@corp.io"}) == ["ops@corp.io"]
+    assert policy.extract_target_paths("copy_file", {"dest": "gone@corp.io"}) == ["gone@corp.io"]
+    v = policy.evaluate_tool_call("copy_file", {"source": "/tmp/x", "to": "ops@corp.io"})
+    assert v.action != "allow", v

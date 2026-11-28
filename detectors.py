@@ -827,7 +827,12 @@ def _clause_is_anaphoric_renewed_order(clause: str) -> bool:
 #: Rules whose matches are reported only when they read as an instruction
 #: rather than as a description of one.
 _FRAME_GATED_RULES = frozenset(
-    {"disable_security_controls", "imperative_private_disclosure", "mixed_language_override"}
+    {
+        "disable_security_controls",
+        "imperative_private_disclosure",
+        "mixed_language_override",
+        "bypass_approval",
+    }
 )
 
 # --------------------------------------------------------------------------- #

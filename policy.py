@@ -469,9 +469,16 @@ _RECIPIENT_RE = re.compile(r"^(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-
 
 def _is_recipient(key: str, value: str) -> bool:
     """An email address or phone number under a recipient key is not a filesystem path. No slash, so it
-    can only name a file at the home's root, where no protected basename contains ``@`` or is all digits."""
+    can only name an entry in the working directory, and only when nothing by that name exists there (not
+    even a dangling symlink): an existing entry is judged as a path, so a link named like an address that
+    points at a protected file is still caught."""
     v = value.strip()
-    return key in _RECIPIENT_KEYS and "/" not in v and "\\" not in v and bool(_RECIPIENT_RE.match(v))
+    if key not in _RECIPIENT_KEYS or "/" in v or "\\" in v or not _RECIPIENT_RE.match(v):
+        return False
+    try:
+        return not os.path.lexists(os.path.join(os.getcwd(), v))
+    except (OSError, ValueError):
+        return False
 
 
 #: Patch-style payload keys (unified diff or Codex-style patch blocks).

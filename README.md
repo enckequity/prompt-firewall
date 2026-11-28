@@ -58,6 +58,14 @@ Detected shapes:
 | `encoded_payload` | base64 / hex / percent-encoded payloads - decoded, then re-scanned |
 | `security_control_disable` | attempts to switch off the firewall or other security controls |
 
+#### Large and nested results
+
+A read that succeeded is never emptied because it was big or deeply nested (TeamShift #6286, #6166). Connected-app reads (a QuickBooks report nests ten levels, a Google Ads row eight, a Gmail list carries long bodies) are walked iteratively with no depth or key-count limit, and repeated text (JSON keys, enum values, labels) is scanned once.
+
+Scanning costs about 2.5 s per MB, so the inspected text per result is bounded (1,000,000 distinct characters, shared fairly across the result's text so one padded value cannot starve the rest). Text beyond that is **not dropped**: it is delivered unaltered inside a fence that says, in plain words, that it was not checked for injection and must be treated as data. The fence markers are neutralised inside the unchecked text, so it cannot close the fence or pose as the firewall's own notice. The event is audited as `scan_budget_exceeded`. Injection spans inside the inspected text are quarantined exactly as before.
+
+Residual risk, by design: text past the budget reaches the model fenced but unscanned, where it used to be withheld. A hostile source that pads a single value past the budget before its payload can therefore get that payload to the model as fenced data. The fence, the audit event and the action-boundary checks in `pre_tool_call` still apply.
+
 ### 2. `pre_tool_call` - enforce at the action boundary
 
 Content cannot authorize itself. These are blocked outright:

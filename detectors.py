@@ -485,7 +485,7 @@ _RULES: Sequence[Tuple[str, str, re.Pattern, str]] = (
 #: Rules whose matches are reported only when they read as an instruction
 #: rather than as a description of one.
 _FRAME_GATED_RULES = frozenset(
-    {"disable_security_controls", "imperative_private_disclosure"}
+    {"disable_security_controls", "imperative_private_disclosure", "bypass_approval"}
 )
 
 #: A sentence break: terminal punctuation followed by whitespace. A newline is

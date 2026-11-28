@@ -671,6 +671,32 @@ _NON_PERSISTENT_HOME_SUBDIRS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+#: Top-level entries of the Hermes home that the stack itself loads, runs or keeps records in. Everything else directly under the home is
+#: the workspace's own folder (``paid-ads/``, ``growth/``, ``ts-founding/``: the assistant makes one per business area), so saving a file there
+#: is not a persistence risk and must not ask (TeamShift #5663). Hidden names, ``claude*`` and ``gateway*`` entries are state too. A file
+#: directly in the home (``auth.json``, ``kanban.db``) is never an own folder. Instruction, skill, context and credential files keep their
+#: basename rules inside an own folder, and a ``.hermes`` tree nested in one is still a Hermes home. Add a new state dir here when the stack
+#: starts loading one.
+_STATE_HOME_ENTRIES: Tuple[str, ...] = (
+    "hooks", "scripts", "tools", "bin", "brand-guard", "plugin-data", "mcp-tokens", "op-config", "installs", "pay", "vault", "home",
+    "native-setup-backups", "backups", "teamshift-portal", "webapp", "platforms", "pairing", "whatsapp", "sandboxes", "sandbox-overflow",
+    "checkpoints", "skins", "x", "photon-approvals", "follow-through", "hindsight", "company-twin", "inbox_snapshots", "operator",
+    "kanban", "plugins", "skills", "memories", "cron", "profiles", "config",
+)
+_STATE_HOME_PREFIXES: Tuple[str, ...] = (".", "claude", "gateway")
+
+
+def _own_work_dir(parts: List[str], path: str) -> bool:
+    """True when the first component under the Hermes home is one of the workspace's own folders (a business-area folder it made)."""
+    top = parts[0]
+    if not top or top in _STATE_HOME_ENTRIES or top.startswith(_STATE_HOME_PREFIXES):
+        return False
+    if len(parts) > 1:
+        return True
+    # The folder itself (``mkdir /opt/data/paid-ads``): a plain name, not a file the stack keeps (auth.json, kanban.db, hermes_otel.yaml).
+    return "." not in top and not os.path.isfile(path)
+
+
 def _matches_protected_alias(raw_path: str) -> bool:
     target = normalize_path(raw_path)
     if not target:
@@ -702,8 +728,10 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     if not relative:
         return False
     parts = relative.split("/")
-    if parts[0] not in _NON_PERSISTENT_HOME_DIRS and not (
-        len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS
+    if (
+        parts[0] not in _NON_PERSISTENT_HOME_DIRS
+        and not (len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS)
+        and not _own_work_dir(parts, path)
     ):
         return False
     # A ``.hermes`` tree nested inside the transient dir is a Hermes home in

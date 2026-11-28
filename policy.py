@@ -452,6 +452,13 @@ RESEARCH_TOOLS: Tuple[str, ...] = (
     "scholar_search",
 )
 
+#: Native credential autofill. It fills a saved login into a page; it never
+#: writes a file, so a path in its arguments is not a write destination
+#: (TeamShift #5663).
+VAULT_AUTOFILL_TOOLS: Tuple[str, ...] = (
+    "browser_vault",
+)
+
 #: Tool names the plugin understands. Anything else is treated as an unknown
 #: side-effecting tool (PF-03): its arguments are inspected for protected
 #: destinations, and it is never auto-allowed to write one.
@@ -462,6 +469,7 @@ KNOWN_TOOLS: Tuple[str, ...] = tuple(
         | set(SKILL_TOOLS)
         | set(READ_ONLY_TOOLS)
         | set(SCOPED_TOOLS)
+        | set(VAULT_AUTOFILL_TOOLS)
     )
 )
 
@@ -819,6 +827,15 @@ _NON_PERSISTENT_HOME_DIRS: Tuple[str, ...] = (
     "workspace",
 )
 
+#: Directories two levels down that are the same kind of scratch space: the
+#: kanban card workspaces (``kanban/workspaces/<card>/``). A card worker's
+#: own files are not persistent configuration, and a card worker cannot answer
+#: an approval ask, so protecting them stops the card (TeamShift #5663). Only
+#: ``kanban/workspaces`` is exempt, not the rest of ``kanban/``.
+_NON_PERSISTENT_HOME_SUBDIRS: Tuple[Tuple[str, str], ...] = (
+    ("kanban", "workspaces"),
+)
+
 
 def _matches_protected_alias(raw_path: str) -> bool:
     # Lexical alias guard: a symlinked plugin directory resolves OUTSIDE the
@@ -878,7 +895,9 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     if not relative:
         return False
     parts = relative.split("/")
-    if parts[0] not in _NON_PERSISTENT_HOME_DIRS:
+    if parts[0] not in _NON_PERSISTENT_HOME_DIRS and not (
+        len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS
+    ):
         return False
     # A ``.hermes`` tree nested inside the transient dir is a Hermes home in
     # its own right (a test fixture or a relocated home), not scratch data.
@@ -3467,7 +3486,8 @@ def _is_read_operation(tool_name: str) -> bool:
     The distinction is made by the tool's own semantics, not by the mere
     presence of a sensitive path in the arguments.
     """
-    return (tool_name or "").lower() in OBSERVE_ONLY_TOOLS
+    name = (tool_name or "").lower()
+    return name in OBSERVE_ONLY_TOOLS or name in VAULT_AUTOFILL_TOOLS
 
 
 def _disables_firewall_plugin(command: str) -> bool:

@@ -1,4 +1,4 @@
-"""Named business-area folders under the Hermes home are the assistant's own work (TeamShift #5663); any other folder stays protected."""
+"""Named business-area folders under the Hermes home are the assistant's own work (TeamShift #5663); state and secrets stay protected (the deny list is tests/test_own_data_tree.py)."""
 import importlib.util
 import sys
 from pathlib import Path
@@ -30,7 +30,7 @@ def test_named_own_folders_are_not_protected_and_a_write_is_allowed(monkeypatch,
 
 def test_any_other_folder_and_state_stay_protected(monkeypatch, tmp_path):
     home = _home(monkeypatch, tmp_path)
-    for rel in ("works/note.md", "github-push-tickets/x.json", "browser-profile/Default/Cookies", "dev-worker-spool/requests/1.json",
+    for rel in ("github-push-tickets/x.json", "browser-profile/Default/Cookies", "dev-worker-spool/requests/1.json",
                 "scripts/job.py", "hooks/pre.sh", "tripwire/events.jsonl", "auth/token.json", "config.yaml", "plugins/x/policy.py"):
         assert policy.is_protected_path(str(home / rel)), rel
 

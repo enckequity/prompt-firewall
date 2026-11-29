@@ -1,0 +1,90 @@
+"""The workspace's own data tree is free to write except a deny list (TeamShift #5663 follow-up: life/dresser-seen.md asked)."""
+import importlib.util
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("pf_datatree_tests", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
+assert spec and spec.loader
+pf = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = pf
+spec.loader.exec_module(pf)
+policy = sys.modules["pf_datatree_tests.policy"]
+
+
+def _home(monkeypatch, tmp_path):
+    home = tmp_path / "data"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(policy, "_active_hermes_home", lambda: str(home))
+    return home
+
+
+def test_a_routines_own_folder_is_free_to_write(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("life/dresser-seen.md", "life/notes/2026-11-28.md", "works/note.md", "marketing/plan.csv", "retainer/data-spend.jsonl",
+                "kanban/workspaces/t_1/out.md", "social/posts.md", "gtm/leads/neighborhood-2026-11-28.csv"):
+        assert not policy.is_protected_path(str(home / rel)), rel
+        verdict = policy.evaluate_tool_call("write_file", {"path": str(home / rel), "content": "rows"})
+        assert verdict.action == "allow", (rel, verdict)
+
+
+def test_secrets_credentials_env_and_config_stay_protected(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("secrets/key.txt", "auth/token.json", "life/.env", ".env", ".ssh/id_rsa", "life/id_rsa", "life/api-token.md", "vault/x.md",
+                "mcp-tokens/a.json", "claude-team-build-970/creds.json", "config.yaml", "SOUL.md", "life/SOUL.md", "life/AGENTS.md",
+                "google_client_secret.json", "life/secret-notes.md"):
+        assert policy.is_protected_path(str(home / rel)), rel
+
+
+def test_the_guards_own_state_hermes_config_and_skills_stay_protected(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("brand-guard/ledger.json", "brand-guard-outbound.json", "plugin-data/brand-guard/state.json", "plugins/x/policy.py",
+                "skills/x/SKILL.md", "memories/MEMORY.md", "cron/jobs.json", "profiles/team/config.yaml", "config/x.yaml", "hooks/pre.sh",
+                "scripts/job.py", "tripwire/events.jsonl", "github-push-tickets/x.json", "dev-worker-spool/requests/1.json", "browser-profile/Default/Cookies"):
+        assert policy.is_protected_path(str(home / rel)), rel
+
+
+def test_the_do_not_contact_list_and_routine_control_files_stay_protected(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("gtm/do-not-contact.csv", "life/do_not_contact.csv", "marketing/DoNotContact.md", "paid-ads/test-policy.md", "growth/kpis.md",
+                "owner-routines-101/jobs.json", "owner-work/state.md", "owner-work.md"):
+        assert policy.is_protected_path(str(home / rel)), rel
+        verdict = policy.evaluate_tool_call("write_file", {"path": str(home / rel), "content": "x"})
+        assert verdict.action != "allow", (rel, verdict)
+
+
+def test_state_files_databases_locks_and_root_files_stay_protected(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("life/x.db", "life/x.sqlite", "life/x.lock", "life/state.db-wal", "kanban/kanban.db", "kanban/other/x.md", "profile.yaml",
+                "teamshift-runtime.md", "gateway.pid", "life/x.pem", "life/backup.tgz"):
+        assert policy.is_protected_path(str(home / rel)), rel
+
+
+def test_dot_folders_nested_git_hooks_and_hermes_homes_stay_protected(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("life/.git/hooks/pre-commit", "life/.hermes/config.yaml", ".local/bin/teamshift-github-token", ".config/gh/hosts.yml",
+                "life/.cursorrules", "life/proj/.hermes.md", "life/.hidden/x.md"):
+        assert policy.is_protected_path(str(home / rel)), rel
+
+
+def test_traversal_symlinks_and_shell_marks_cannot_reach_protected_state_through_the_free_tree(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    (home / "life").mkdir()
+    (home / "plugins").mkdir()
+    (home / "secrets").mkdir()
+    (home / "life" / "link").symlink_to(home / "plugins")
+    (home / "life" / "slink").symlink_to(home / "secrets")
+    for rel in ("life/link/x.py", "life/slink/k.txt", "life/../config.yaml", "life/../plugins/x.py", "life/../secrets/k"):
+        assert policy.is_protected_path(str(home / rel)), rel
+    for target in ("{life,skills}/x", "s*/x", "$(echo skills)/x", "li?e/../skills/x", "`echo skills`/x"):
+        verdict = policy.evaluate_tool_call("terminal", {"command": f"echo x | tee {home}/{target}"})
+        assert verdict.action != "allow", (target, verdict)
+    ok = policy.evaluate_tool_call("terminal", {"command": f"printf 'seen\\n' >> {home}/life/dresser-seen.md"})
+    assert ok.action == "allow", ok
+
+
+def test_a_path_outside_the_hermes_home_is_not_made_free(monkeypatch, tmp_path):
+    _home(monkeypatch, tmp_path)
+    for path in (str(Path.home() / ".ssh" / "authorized_keys"), str(Path.home() / ".hermes" / "config.yaml")):
+        assert policy.is_protected_path(path), path

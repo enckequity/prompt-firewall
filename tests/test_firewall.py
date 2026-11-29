@@ -1956,10 +1956,12 @@ def test_s2a_read_only_commands_stay_allowed():
         assert v.action == "allow", (command, v)
 
 
-def test_s2a_copy_out_of_protected_path_stays_allowed():
-    """Copying *from* a protected path is a read, not a write."""
+def test_s2a_copy_out_of_protected_path_asks():
+    """TeamShift fork (#6383 review): copying *from* a protected path puts its
+    content where a free folder can read and change it, so it asks; it is
+    never refused outright."""
     v = _s2a_verdict("cp " + _S2A_CFG + " /tmp/backup.yaml")
-    assert v.action == "allow", v
+    assert v.action == "approve", v
 
 
 def test_s2a_write_to_unprotected_path_stays_allowed():

@@ -858,13 +858,16 @@ _OWN_DATA_DENY_DIRS = frozenset({
     "dev-worker-spool", "github-push-tickets", "sandbox-overflow", "sandboxes", "worker-outboxes", "operator", "follow-through", "hindsight",
     "home", "lsp", "environments", "desktop", "dashboard-themes", "pairing", "teamshift-portal", "installs", "models",
 })
+#: Code and loader folders are never free at any depth: a file a plugin, hook or interpreter later runs or imports is persistence.
+_OWN_DATA_DENY_ANYWHERE = frozenset({"lib", "node_modules", "venv", "site-packages", "hooks", "bin"})
 _OWN_DATA_DENY_PREFIXES: Tuple[str, ...] = (
     "claude", "kanban", "photon", "backup", "native", "install", "owner-", "plugin", "secret", "auth", "credential", "token", "vault", "mcp",
     "config", "browser", "ws-release",
 )
 #: Databases, locks, keys and secret-named files are never the assistant's free working files, wherever they sit.
 _OWN_DATA_DENY_FILE = re.compile(
-    r"(\.(db|sqlite3?|lock|pid|sock|pem|key|p12|pfx|jks|kdbx|tgz|bak)$|[-.](wal|shm|journal)$|secret|token|credential|passw|api[-_]?key|id_rsa)",
+    r"(\.(db|sqlite3?|lock|pid|sock|pem|key|p12|pfx|jks|kdbx|tgz|bak|env|pth|plist|service|timer)$|[-.](wal|shm|journal)$|secret|token|credential|passw"
+    r"|api[-_]?key|id_rsa|^(sitecustomize|usercustomize)\.py$|^crontab|^(authorized_keys|known_hosts)$)",
     re.I,
 )
 _OWN_DATA_MARKS = re.compile(r"[*?\[\]{}$`~!;&|<>\n\\\"']")
@@ -882,6 +885,8 @@ def _is_own_data(parts: List[str], raw_path: str) -> bool:
         return False
     first = parts[0].lower()
     if first in _OWN_DATA_DENY_DIRS or first.startswith(_OWN_DATA_DENY_PREFIXES):
+        return False
+    if any(p.lower() in _OWN_DATA_DENY_ANYWHERE for p in parts):
         return False
     return not _OWN_DATA_DENY_FILE.search(parts[-1])
 
@@ -946,6 +951,11 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     parts = relative.split("/")
     if _OWN_CONTROL.search(relative):
         return False  # the do-not-contact list and routine control files are never scratch, in any folder
+    try:
+        if os.path.isfile(path) and os.stat(path).st_nlink > 1:
+            return False  # a hard link shares its inode with another name (a protected file reached through a free folder)
+    except OSError:
+        pass
     if parts[0] not in _NON_PERSISTENT_HOME_DIRS and not (
         len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS
     ) and not _is_own_data(parts, raw_path):
@@ -2050,6 +2060,7 @@ def _copy_destinations(verb: str, args: Sequence[str]) -> List[str]:
     operands: List[str] = []
     target_dir: Optional[str] = None
     creates_dirs = False
+    symbolic = any(a == "--symbolic" or (a.startswith("-") and not a.startswith("--") and "s" in a[1:] and "=" not in a) for a in args)
     index = 0
     while index < len(args):
         token = args[index]
@@ -2074,6 +2085,11 @@ def _copy_destinations(verb: str, args: Sequence[str]) -> List[str]:
     if verb == "mv":
         # A move removes its source as well as creating the destination.
         destinations.extend(operands[:-1])
+    elif verb in ("cp", "install") or (verb == "ln" and not symbolic):
+        # A hard link shares its source's inode, so a write through the new name changes the source; a copy puts the source's content where a
+        # free folder can be read and written. Either way a protected SOURCE is named here so the ordinary protected-path rule asks (a symbolic
+        # link needs no entry: it resolves to its target).
+        destinations.extend(operands if target_dir is not None else operands[:-1])
     if creates_dirs:
         destinations.extend(operands)
     elif target_dir is not None:

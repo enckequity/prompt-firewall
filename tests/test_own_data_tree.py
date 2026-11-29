@@ -174,3 +174,20 @@ def test_unattended_control_files_that_code_reads_stay_protected(monkeypatch, tm
                 "mail-filing/state.json", "mail-filing/keep.txt", "task-upkeep/state.json"):
         assert policy.is_protected_path(str(home / rel)), rel
         assert policy.evaluate_tool_call("terminal", {"command": f"echo '{{}}' > {home}/{rel}"}).action != "allow", rel
+
+
+def test_consent_and_approval_ledgers_are_not_freely_editable(monkeypatch, tmp_path):
+    """Lead, on #6383: safeguard/ holds the record of what people agreed to; lifeadmin/*.jsonl and life/sitter-packet.jsonl are ledgers too.
+    They are denied (an append asks as well, which is less code than telling an append from an edit across every tool path)."""
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("safeguard/parent-protection.jsonl", "safeguard/anything.md", "safeguard/sub/x.json", "lifeadmin/reminders.jsonl",
+                "lifeadmin/2026/refills.jsonl", "life/sitter-packet.jsonl", "life/sitter-packet.md"):
+        assert policy.is_protected_path(str(home / rel)), rel
+        for verdict in (policy.evaluate_tool_call("write_file", {"path": str(home / rel), "content": "x"}),
+                        policy.evaluate_tool_call("terminal", {"command": f"printf x >> {home}/{rel}"}),
+                        policy.evaluate_tool_call("terminal", {"command": f"truncate -s 0 {home}/{rel}"}),
+                        policy.evaluate_tool_call("terminal", {"command": f"sed -i s/a/b/ {home}/{rel}"})):
+            assert verdict.action != "allow", (rel, verdict)
+    # the rest of those folders' plain notes and the household folder stay free
+    for rel in ("lifeadmin/notes.md", "life/dresser-seen.md", "life/notes/2026-11-28.md"):
+        assert not policy.is_protected_path(str(home / rel)), rel

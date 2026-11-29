@@ -861,6 +861,8 @@ _OWN_DATA_DENY_DIRS = frozenset({
     "codex", "webapp", "company-twin", "webhook", "mac", "ssh", "routines", "goals", "approvals", "accounts",
     # control and state files code reads unattended: opsdesk/gate.json runs argv checks from a native cron monitor with no model or approval
     "opsdesk", "mail-filing", "task-upkeep",
+    # the record of what people agreed to (safeguard/parent-protection.jsonl: a scan refuses unless its newest line is an active consent grant)
+    "safeguard",
 })
 #: Code and loader folders are never free at any depth: a file a plugin, hook or interpreter later runs or imports is persistence.
 _OWN_DATA_DENY_ANYWHERE = frozenset({"lib", "node_modules", "venv", "site-packages", "hooks", "bin"})
@@ -877,7 +879,12 @@ _OWN_DATA_DENY_FILE = re.compile(
 )
 _OWN_DATA_MARKS = re.compile(r"[*?\[\]{}$`~!;&|<>\n\\\"']")
 #: The do-not-contact list and the routines' control files change only with the person's OK (the guard enforces the same names, #6303).
-_OWN_CONTROL = re.compile(r"(?:do[-_]?not[-_]?contact|(?:^|/)(?:paid-ads/test-policy|growth/kpis)\.md$)", re.I)
+_OWN_CONTROL = re.compile(
+    r"(?:do[-_]?not[-_]?contact|(?:^|/)(?:paid-ads/test-policy|growth/kpis)\.md$"
+    # consent and approval ledgers kept in ordinary folders: a record of what people agreed to is not freely editable, appends included
+    r"|(?:^|/)lifeadmin/(?:[^/]+/)*[^/]*\.jsonl$|(?:^|/)life/sitter-packet[^/]*$|(?:^|/)safeguard/)",
+    re.I,
+)
 
 
 def _is_own_data(parts: List[str], raw_path: str) -> bool:

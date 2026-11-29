@@ -693,6 +693,8 @@ _OWN_DATA_DENY_DIRS = frozenset({
     "home", "lsp", "environments", "desktop", "dashboard-themes", "pairing", "teamshift-portal", "installs", "models",
     # state that code writes under the home (found by review against the code, not the owner listing alone)
     "codex", "webapp", "company-twin", "webhook", "mac", "ssh", "routines", "goals", "approvals", "accounts",
+    # control and state files code reads unattended: opsdesk/gate.json runs argv checks from a native cron monitor with no model or approval
+    "opsdesk", "mail-filing", "task-upkeep",
 })
 #: Code and loader folders are never free at any depth: a file a plugin, hook or interpreter later runs or imports is persistence.
 _OWN_DATA_DENY_ANYWHERE = frozenset({"lib", "node_modules", "venv", "site-packages", "hooks", "bin"})

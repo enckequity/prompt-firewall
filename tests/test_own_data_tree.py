@@ -88,3 +88,34 @@ def test_a_path_outside_the_hermes_home_is_not_made_free(monkeypatch, tmp_path):
     _home(monkeypatch, tmp_path)
     for path in (str(Path.home() / ".ssh" / "authorized_keys"), str(Path.home() / ".hermes" / "config.yaml")):
         assert policy.is_protected_path(path), path
+
+
+def test_a_hard_link_or_copy_of_a_protected_file_into_the_free_tree_asks(monkeypatch, tmp_path):
+    """Review of #6383: with every subfolder protected a hard link into one was harmless; in the free tree it shares the protected inode."""
+    import os
+    home = _home(monkeypatch, tmp_path)
+    (home / "life").mkdir()
+    (home / "skills").mkdir()
+    for name in ("config.yaml", ".env", "SOUL.md"):
+        (home / name).write_text("x")
+    (home / "skills" / "a.md").write_text("x")
+    for command in (f"ln {home}/config.yaml {home}/life/c.yaml", f"ln {home}/.env {home}/life/e.txt", f"ln -f {home}/SOUL.md {home}/life/s.md",
+                    f"cp {home}/.env {home}/life/e.txt", f"cp -r {home}/skills {home}/life/s", f"cp {home}/config.yaml {home}/life/config-copy.md",
+                    f"cp -t {home}/life {home}/config.yaml", f"install {home}/config.yaml {home}/life/c2", f"mv {home}/config.yaml {home}/life/c3"):
+        verdict = policy.evaluate_tool_call("terminal", {"command": command})
+        assert verdict.action != "allow", (command, verdict)
+    # a symbolic link is resolved to its target by the path rule, and an ordinary copy of a free file stays free
+    (home / "life" / "notes.md").write_text("n")
+    for command in (f"cp {home}/life/notes.md {home}/life/notes2.md", f"ln -s {home}/life/notes.md {home}/life/l.md"):
+        assert policy.evaluate_tool_call("terminal", {"command": command}).action == "allow", command
+    # a hard link that already exists is the protected file wherever it sits
+    os.link(home / "config.yaml", home / "life" / "hard.yaml")
+    assert policy.is_protected_path(str(home / "life" / "hard.yaml"))
+    assert policy.evaluate_tool_call("write_file", {"path": str(home / "life" / "hard.yaml"), "content": "x"}).action != "allow"
+
+
+def test_loader_paths_and_env_files_are_not_free_working_files(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("life/prod.env", "life/lib/x.py", "life/node_modules/x/index.js", "life/venv/bin/activate", "life/site-packages/x.pth",
+                "life/sitecustomize.py", "life/crontab", "life/job.plist", "life/svc.service", "life/authorized_keys", "life/known_hosts"):
+        assert policy.is_protected_path(str(home / rel)), rel

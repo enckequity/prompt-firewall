@@ -152,3 +152,15 @@ def test_a_link_naming_state_by_a_bare_relative_name_asks(monkeypatch, tmp_path)
         verdict = policy.evaluate_tool_call("terminal", {"command": command})
         assert verdict.action != "allow", (command, verdict)
     assert policy.evaluate_tool_call("terminal", {"command": f"ln {home}/life/a.md {home}/life/b.md"}).action == "allow"
+
+
+def test_credential_and_runtime_state_that_code_writes_under_the_home_stays_protected(monkeypatch, tmp_path):
+    """Fourth review of #6383: names found in the code (ts_codex.py's codex-subscription/auth.json, mac/connection.json, ...) must not flip to
+    free; the same names inside an ordinary folder are credential-like too."""
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("codex-subscription/staged/auth.json", "codex-subscription/fallback.json", "codex/auth.json", "mac/connection.json",
+                "life/auth.json", "life/oauth.json", "life/connection.json", "life/Cookies", "ssh/config", "webapp/x.json", "company-twin/x.md",
+                "webhook/subscriptions.json", "routines/jobs.json", "life/jobs.json", "goals/g.md", "approvals/a.json", "accounts/a.json",
+                "life/subscriptions.json"):
+        assert policy.is_protected_path(str(home / rel)), rel
+    assert not policy.is_protected_path(str(home / "life" / "dresser-seen.md"))

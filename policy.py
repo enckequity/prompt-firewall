@@ -857,17 +857,20 @@ _OWN_DATA_DENY_DIRS = frozenset({
     "sessions", "pending", "pending_messages", "pay", "processes", "approval-link", "bot_relay", "bot-desktop", "browser-profile",
     "dev-worker-spool", "github-push-tickets", "sandbox-overflow", "sandboxes", "worker-outboxes", "operator", "follow-through", "hindsight",
     "home", "lsp", "environments", "desktop", "dashboard-themes", "pairing", "teamshift-portal", "installs", "models",
+    # state that code writes under the home (found by review against the code, not the owner listing alone)
+    "codex", "webapp", "company-twin", "webhook", "mac", "ssh", "routines", "goals", "approvals", "accounts",
 })
 #: Code and loader folders are never free at any depth: a file a plugin, hook or interpreter later runs or imports is persistence.
 _OWN_DATA_DENY_ANYWHERE = frozenset({"lib", "node_modules", "venv", "site-packages", "hooks", "bin"})
 _OWN_DATA_DENY_PREFIXES: Tuple[str, ...] = (
     "claude", "kanban", "photon", "backup", "native", "install", "owner-", "plugin", "secret", "auth", "credential", "token", "vault", "mcp",
-    "config", "browser", "ws-release",
+    "config", "browser", "ws-release", "codex", "oauth", "ssh", "webhook", "subscription",
 )
 #: Databases, locks, keys and secret-named files are never the assistant's free working files, wherever they sit.
 _OWN_DATA_DENY_FILE = re.compile(
     r"(\.(db|sqlite3?|lock|pid|sock|pem|key|p12|pfx|jks|kdbx|tgz|bak|env|pth|plist|service|timer)$|[-.](wal|shm|journal)$|secret|token|credential|passw"
-    r"|api[-_]?key|id_rsa|^(sitecustomize|usercustomize)\.py$|^crontab|^(authorized_keys|known_hosts)$)",
+    r"|api[-_]?key|id_rsa|^(sitecustomize|usercustomize)\.py$|^crontab|^(authorized_keys|known_hosts)$"
+    r"|^auth|oauth|^connection|^cookies|subscriptions?\.json$|^jobs\.json$|^(fallback|credentials?)\.json$)",
     re.I,
 )
 _OWN_DATA_MARKS = re.compile(r"[*?\[\]{}$`~!;&|<>\n\\\"']")

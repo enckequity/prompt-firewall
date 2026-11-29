@@ -119,3 +119,24 @@ def test_loader_paths_and_env_files_are_not_free_working_files(monkeypatch, tmp_
     for rel in ("life/prod.env", "life/lib/x.py", "life/node_modules/x/index.js", "life/venv/bin/activate", "life/site-packages/x.pth",
                 "life/sitecustomize.py", "life/crontab", "life/job.plist", "life/svc.service", "life/authorized_keys", "life/known_hosts"):
         assert policy.is_protected_path(str(home / rel)), rel
+
+
+def test_every_way_to_hard_link_a_protected_file_asks_in_one_command(monkeypatch, tmp_path):
+    """Second review of #6383: -S<suffix> clusters containing an s, link, nice ln, busybox ln, a brace group, os.link, find -exec ln and xargs ln
+    all create a hard link; a same-command write through it must not be free. The command asks when it holds any link primitive and names a
+    protected path or name."""
+    home = _home(monkeypatch, tmp_path)
+    (home / "life").mkdir()
+    (home / "config.yaml").write_text("x")
+    c, l = f"{home}/config.yaml", f"{home}/life/a"
+    for command in (f"ln -S.s {c} {l} && echo pwn > {l}", f"ln -bS.s {c} {l}", f"ln -fS.s {c} {l}", f"ln -Ss {c} {l}", f"link {c} {l} && sed -i s/x/y/ {l}",
+                    f"nice ln {c} {l}", f"busybox ln {c} {l}", f"{{ ln {c} {l}; }}", f"find {home} -name config.yaml -exec ln {{}} {l} \\;",
+                    f"echo {c} | xargs ln -t {home}/life", f"cd {home}/life && ln ../config.yaml a", f"cp -l {c} {l}", f"cp --link {c} {l}"):
+        verdict = policy.evaluate_tool_call("terminal", {"command": command})
+        assert verdict.action != "allow", (command, verdict)
+    code = f"import os;os.link('{c}','{l}');open('{l}','w').write('x')"
+    assert policy.evaluate_tool_call("execute_code", {"code": code}).action != "allow"
+    assert policy.evaluate_tool_call("terminal", {"command": f"python3 -c \"{code}\""}).action != "allow"
+    # linking only free files stays free
+    (home / "life" / "n.md").write_text("n")
+    assert policy.evaluate_tool_call("terminal", {"command": f"ln {home}/life/n.md {home}/life/m.md"}).action == "allow"

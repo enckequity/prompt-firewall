@@ -140,3 +140,15 @@ def test_every_way_to_hard_link_a_protected_file_asks_in_one_command(monkeypatch
     # linking only free files stays free
     (home / "life" / "n.md").write_text("n")
     assert policy.evaluate_tool_call("terminal", {"command": f"ln {home}/life/n.md {home}/life/m.md"}).action == "allow"
+
+
+def test_a_link_naming_state_by_a_bare_relative_name_asks(monkeypatch, tmp_path):
+    """Third review of #6383: relative state names the path scan never sees (scripts/job.py, auth.json, hooks/pre.sh, state.db) are matched by
+    name when the command holds a link primitive. A glob or concatenated name is not seen: the same hard-link route into work/ was already
+    open before the own data tree, and the st_nlink check protects a link once it exists."""
+    home = _home(monkeypatch, tmp_path)
+    for command in ("ln scripts/job.py life/j && echo evil >> life/j", "ln auth.json life/a && printf x > life/a", "cd life && ln ../hooks/pre.sh p.sh",
+                    "ln state.db life/s", "ln kanban/kanban.db life/k", "ln brand-guard/ledger.json life/b"):
+        verdict = policy.evaluate_tool_call("terminal", {"command": command})
+        assert verdict.action != "allow", (command, verdict)
+    assert policy.evaluate_tool_call("terminal", {"command": f"ln {home}/life/a.md {home}/life/b.md"}).action == "allow"

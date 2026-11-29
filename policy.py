@@ -1938,7 +1938,8 @@ _LINK_PRIMITIVE = re.compile(
     r"(?<![\w.-])(?:ln|link|linkat)(?![\w-])|os\.link\b|\.link\(|--link\b|--link-dest|\bcp\b[^;&|\n]*\s-[A-Za-z]*l[A-Za-z]*(?:\s|$)"
 )
 _PROTECTED_NAME = re.compile(
-    r"(?<![\w-])(?:config\.yaml|SOUL\.md|AGENTS\.md|MEMORY\.md|USER\.md|\.env|plugins|skills|memories|cron|profiles|config)(?![\w])"
+    r"(?<![\w-])(?:config\.yaml|SOUL\.md|AGENTS\.md|MEMORY\.md|USER\.md|\.env|auth\.json|plugins|skills|memories|cron|profiles|config"
+    r"|secrets?|vault|hooks|scripts|brand-guard\S*|plugin-data|tripwire|kanban\S*|gateway\S*|state\S*|[\w.-]+\.(?:db|sqlite3?|pem|key))(?![\w])"
 )
 
 

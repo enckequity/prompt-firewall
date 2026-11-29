@@ -164,3 +164,13 @@ def test_credential_and_runtime_state_that_code_writes_under_the_home_stays_prot
                 "life/subscriptions.json"):
         assert policy.is_protected_path(str(home / rel)), rel
     assert not policy.is_protected_path(str(home / "life" / "dresser-seen.md"))
+
+
+def test_unattended_control_files_that_code_reads_stay_protected(monkeypatch, tmp_path):
+    """Fifth review of #6383: opsdesk/gate.json holds argv checks that a no-model cron monitor runs, gate.d and native-delivery.json are its
+    settings and ledger (opsdesk_gate.py, offer_desk.py, native_delivery.py); mail-filing and task-upkeep keep the filers' state."""
+    home = _home(monkeypatch, tmp_path)
+    for rel in ("opsdesk/gate.json", "opsdesk/gate.d/mail.json", "opsdesk/native-delivery.json", "opsdesk/digest/2026-11-28.md",
+                "mail-filing/state.json", "mail-filing/keep.txt", "task-upkeep/state.json"):
+        assert policy.is_protected_path(str(home / rel)), rel
+        assert policy.evaluate_tool_call("terminal", {"command": f"echo '{{}}' > {home}/{rel}"}).action != "allow", rel

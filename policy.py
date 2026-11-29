@@ -677,6 +677,49 @@ _NON_PERSISTENT_HOME_SUBDIRS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+# The workspace's own data tree (TeamShift #5663 follow-up): the assistant's files under the Hermes home are free to write, as a deny list,
+# not a list of allowed folders. An allowlist asked the owner for every new folder a routine made (life/dresser-seen.md); the state and
+# secrets that must stay protected are fewer and named. A path is free only when it is in a SUBFOLDER (a file directly in the home is
+# config or state), no component starts with "." (.env, .ssh, .git hooks, .local tools, a nested .hermes), the first component is not an
+# infrastructure folder or prefix below, the name is not a database, lock, key or secret, and the raw path holds no glob, brace, variable
+# or substitution mark (the first component is read literally). Config, skills, plugins, memories and cron stay protected by the home
+# lists, credentials and instruction files by their names, and the do-not-contact list and routine control files below by name.
+_OWN_DATA_DENY_DIRS = frozenset({
+    "auth", "secrets", "secret", "vault", "tokens", "credentials", "mcp-tokens", "teamshift-vault", "op-config",
+    "brand-guard", "hooks", "shell-hooks", "scripts", "bin", "tools", "tool-slimmer", "tripwire", "plugin-data", "plugin-update-checks",
+    "plugins", "skills", "memories", "cron", "profiles", "config", "kanban", "gateway", "platforms", "runtime", "state", "state-snapshots",
+    "sessions", "pending", "pending_messages", "pay", "processes", "approval-link", "bot_relay", "bot-desktop", "browser-profile",
+    "dev-worker-spool", "github-push-tickets", "sandbox-overflow", "sandboxes", "worker-outboxes", "operator", "follow-through", "hindsight",
+    "home", "lsp", "environments", "desktop", "dashboard-themes", "pairing", "teamshift-portal", "installs", "models",
+})
+_OWN_DATA_DENY_PREFIXES: Tuple[str, ...] = (
+    "claude", "kanban", "photon", "backup", "native", "install", "owner-", "plugin", "secret", "auth", "credential", "token", "vault", "mcp",
+    "config", "browser", "ws-release",
+)
+#: Databases, locks, keys and secret-named files are never the assistant's free working files, wherever they sit.
+_OWN_DATA_DENY_FILE = re.compile(
+    r"(\.(db|sqlite3?|lock|pid|sock|pem|key|p12|pfx|jks|kdbx|tgz|bak)$|[-.](wal|shm|journal)$|secret|token|credential|passw|api[-_]?key|id_rsa)",
+    re.I,
+)
+_OWN_DATA_MARKS = re.compile(r"[*?\[\]{}$`~!;&|<>\n\\\"']")
+#: The do-not-contact list and the routines' control files change only with the person's OK (the guard enforces the same names, #6303).
+_OWN_CONTROL = re.compile(r"(?:do[-_]?not[-_]?contact|(?:^|/)(?:paid-ads/test-policy|growth/kpis)\.md$)", re.I)
+
+
+def _is_own_data(parts: List[str], raw_path: str) -> bool:
+    """True when a path under the Hermes home (as components of the part after the home) is the assistant's own free working file."""
+    if len(parts) < 2:
+        return False  # a file directly in the home is configuration or state
+    if raw_path and _OWN_DATA_MARKS.search(raw_path):
+        return False
+    if any(p.startswith(".") or not p for p in parts):
+        return False
+    first = parts[0].lower()
+    if first in _OWN_DATA_DENY_DIRS or first.startswith(_OWN_DATA_DENY_PREFIXES):
+        return False
+    return not _OWN_DATA_DENY_FILE.search(parts[-1])
+
+
 def _matches_protected_alias(raw_path: str) -> bool:
     target = normalize_path(raw_path)
     if not target:
@@ -708,9 +751,11 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     if not relative:
         return False
     parts = relative.split("/")
+    if _OWN_CONTROL.search(relative):
+        return False  # the do-not-contact list and routine control files are never scratch, in any folder
     if parts[0] not in _NON_PERSISTENT_HOME_DIRS and not (
         len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS
-    ):
+    ) and not _is_own_data(parts, raw_path):
         return False
     # A ``.hermes`` tree nested inside the transient dir is a Hermes home in
     # its own right (a test fixture or a relocated home), not scratch data.

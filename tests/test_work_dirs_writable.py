@@ -32,7 +32,7 @@ def test_work_files_are_not_protected(monkeypatch, tmp_path):
 def test_config_and_instruction_files_stay_protected(monkeypatch, tmp_path):
     home = _home(monkeypatch, tmp_path)
     for rel in ("config.yaml", "SOUL.md", "skills/x/SKILL.md", "plugins/prompt-firewall/policy.py",
-                "work/AGENTS.md", "workspace/SOUL.md", "work/.hermes/config.yaml", "works/note.md"):
+                "work/AGENTS.md", "workspace/SOUL.md", "work/.hermes/config.yaml"):
         assert policy.is_protected_path(str(home / rel)), rel
 
 

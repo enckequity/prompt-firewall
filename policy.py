@@ -1582,7 +1582,6 @@ def _copy_destinations(verb: str, args: Sequence[str]) -> List[str]:
     operands: List[str] = []
     target_dir: Optional[str] = None
     creates_dirs = False
-    symbolic = any(a == "--symbolic" or (a.startswith("-") and not a.startswith("--") and "s" in a[1:] and "=" not in a) for a in args)
     index = 0
     while index < len(args):
         token = args[index]
@@ -1607,10 +1606,9 @@ def _copy_destinations(verb: str, args: Sequence[str]) -> List[str]:
     if verb == "mv":
         # A move removes its source as well as creating the destination.
         destinations.extend(operands[:-1])
-    elif verb in ("cp", "install") or (verb == "ln" and not symbolic):
-        # A hard link shares its source's inode, so a write through the new name changes the source; a copy puts the source's content where a
-        # free folder can be read and written. Either way a protected SOURCE is named here so the ordinary protected-path rule asks (a symbolic
-        # link needs no entry: it resolves to its target).
+    elif verb in ("cp", "install"):
+        # A copy puts a protected source's content where a free folder can be read and written, so the source is named here and the ordinary
+        # protected-path rule asks. (Hard links are caught as a whole by _hardlinks_protected, which does not parse ln's flags.)
         destinations.extend(operands if target_dir is not None else operands[:-1])
     if creates_dirs:
         destinations.extend(operands)
@@ -1929,6 +1927,25 @@ def extract_command_text(tool_name: str, args: Any) -> str:
         if isinstance(value, str) and value.strip():
             return value
     return ""
+
+
+#: A hard link shares its source's inode, so with every subfolder of the home free a link to a protected file would be a free way to write it.
+#: The link forms are not parsed one by one (ln's flag clusters, link, nice ln, find -exec ln, xargs ln, os.link, cp -l are all the same
+#: hazard): a command that contains ANY link primitive and names a protected path or a protected name asks. A symbolic link is harmless but
+#: is asked too when it names one (fail closed). A source assembled from a variable at run time is not seen here; the st_nlink check in
+#: _within_non_persistent_home protects a link that already exists.
+_LINK_PRIMITIVE = re.compile(
+    r"(?<![\w.-])(?:ln|link|linkat)(?![\w-])|os\.link\b|\.link\(|--link\b|--link-dest|\bcp\b[^;&|\n]*\s-[A-Za-z]*l[A-Za-z]*(?:\s|$)"
+)
+_PROTECTED_NAME = re.compile(
+    r"(?<![\w-])(?:config\.yaml|SOUL\.md|AGENTS\.md|MEMORY\.md|USER\.md|\.env|plugins|skills|memories|cron|profiles|config)(?![\w])"
+)
+
+
+def _hardlinks_protected(command: str, mentioned: Sequence[str]) -> bool:
+    if not command or not _LINK_PRIMITIVE.search(command):
+        return False
+    return bool(_PROTECTED_NAME.search(command)) or any(is_protected_path(token) for token in mentioned)
 
 
 def _paths_mentioned_in_command(command: str) -> List[str]:
@@ -2927,6 +2944,17 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     # ------------------------------------------------------------------ #
     if name in EXEC_TOOLS and command:
         mentioned = _paths_mentioned_in_command(command)
+        if _hardlinks_protected(command, mentioned):
+            return Verdict(
+                action="approve",
+                reason="hardlink_to_protected_requires_approval",
+                detail=(
+                    "Approval required: this command creates a link (or a copy by link) and names a protected path. A hard link shares "
+                    "its source's file, so writing through the new name would change the protected file."
+                ),
+                rule_key="prompt-firewall.hardlink-protected",
+                findings=tuple(findings),
+            )
         for token in mentioned:
             if is_protected_path(token) and injection:
                 return Verdict(

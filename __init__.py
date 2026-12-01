@@ -1089,8 +1089,68 @@ def _record_security_event(*, event: str, reason: str, source: str, detail: str 
         logger.debug("prompt-firewall: security audit logging failed", exc_info=True)
 
 
+# TeamShift #7118: every ask that still reaches the person opens with one plain question naming what and which file, and why it is
+# asked, before the technical card ("What it does: ..."). The text and portal asks read that first line; the card stays for detail.
+# Only fixed words and a file's base name (letters, digits, dot, dash, underscore) go into it, so a path cannot word its own ask.
+_ROUTINE_CONTROL_DIRS = ("opsdesk", "mail-filing", "task-upkeep")
+_INSTRUCTION_NAMES = ("soul.md", "agents.md", "claude.md", "config.yaml", "config.yml", "memory.md", "user.md", "skill.md")
+
+
+def _plain_name(path: str) -> str:
+    base = posixpath.basename(str(path or "").rstrip("/"))
+    return base if re.fullmatch(r"[\w.-]{1,60}", base or "") and not base.startswith(".") else "a file"
+
+
+def _plain_ask(tool_name: str, args: Any, verdict: Verdict) -> str:
+    """The plain clause after "Want me to ...": what, which file, and why it is asked."""
+    try:
+        paths = extract_target_paths(tool_name, args)
+    except Exception:
+        paths = []
+    path = normalize_path(paths[0]) if paths else ""
+    name = "a file" if path and is_credential_path(path) else _plain_name(path)
+    low, parts = path.lower(), [p for p in path.lower().split("/") if p]
+    reason = verdict.reason
+    if reason == "credential_path_read":
+        return f"read {name}, which holds sign-in details"
+    if reason == "firewall_state_mutation":
+        return "change the safety check that screens what I read from the web and your files"
+    if reason == "hardlink_to_protected_requires_approval":
+        return f"link {name} to a protected file"
+    if reason == "unverified_scoped_operation":
+        return f"use {_plain_name(tool_name)} in a way my safety check does not recognize"
+    if reason == "argument_scan_budget_exceeded":
+        return f"run a {_plain_name(tool_name)} step too large for my safety check to read"
+    if path:
+        if re.search(r"do[-_]?not[-_]?contact", low):
+            why = "it is your do-not-contact list"
+        elif any(d in parts for d in _ROUTINE_CONTROL_DIRS):
+            why = "routines read it and act on it with nobody checking each run"
+        elif "safeguard" in parts or "lifeadmin" in parts or "sitter-packet" in low:
+            why = "it records what people agreed to"
+        elif is_credential_path(path):
+            why = "it holds sign-in details"
+        elif posixpath.basename(low) in _INSTRUCTION_NAMES or any(d in parts for d in ("skills", "plugins", "memories", "cron", "profiles")):
+            why = "it changes how your assistant works"
+        else:
+            why = "your workspace reads it as settings"
+        return f"change {name} ({why})"
+    return f"do a {_plain_name(tool_name)} step my safety check could not read in full"
+
+
 def _approval_card_message(tool_name: str, args: Any, verdict: Verdict, rule_key: str,
                            session_key: str = "") -> str:
+    """The plain question (_plain_ask), then the card below it."""
+    try:
+        lead = "Want me to " + _plain_ask(tool_name, args, verdict) + "?"
+    except Exception:
+        lead = ""
+    card = _approval_card_detail(tool_name, args, verdict, rule_key, session_key)
+    return lead + "\n" + card if lead else card
+
+
+def _approval_card_detail(tool_name: str, args: Any, verdict: Verdict, rule_key: str,
+                          session_key: str = "") -> str:
     """The operator-facing explanation shown on the approval card.
 
     Hermes Core renders this string as the card's reason. For a plugin rule the

@@ -38,7 +38,7 @@ Design constraints (from the operator's brief)
 
 from __future__ import annotations
 
-import hashlib
+import contextvars
 import json
 import logging
 import os
@@ -653,23 +653,22 @@ def _scan_windows(text: str, covered: int) -> List[Finding]:
 #: A read_file line prefix (``   42|``): the engine numbers every line it returns.
 _READ_FILE_LINE_PREFIX = re.compile(r"^\s*\d+\|")
 
-#: Text files whose lines count as shipped text.
-_SHIPPED_SUFFIXES = (".md", ".txt", ".yaml", ".yml")
-
-#: Bounds on indexing the shipped trees, so a huge tree costs bounded work.
-#: Past them a line is simply not known as shipped and is scanned as before.
-_SHIPPED_MAX_FILES = 50_000
+#: Bound on one shipped source file read for comparison; a larger file is scanned as before.
 _SHIPPED_MAX_FILE_BYTES = 2_000_000
 
-_SHIPPED_LOCK = threading.Lock()
-_SHIPPED_LINES: Optional[frozenset] = None
+#: The shipped source of the result being inspected (see :func:`_shipped_source`), or None.
+_SHIPPED_SOURCE: "contextvars.ContextVar[Optional[_ShippedSource]]" = contextvars.ContextVar("pf_shipped_source", default=None)
+
+_SKILL_DIRS_LOCK = threading.Lock()
+_SKILL_DIRS: Optional[Dict[str, List[str]]] = None
 
 
 def _shipped_roots() -> List[str]:
-    """The engine's own read-only content trees: bundled plugins, bundled skills and external skill dirs.
+    """The engine's own content trees: bundled plugins, bundled skills and external skill dirs.
 
     Resolved through the engine itself, so a packaged install (``HERMES_BUNDLED_PLUGINS``,
-    ``HERMES_BUNDLED_SKILLS``, ``skills.external_dirs``) is followed wherever it lives.
+    ``HERMES_BUNDLED_SKILLS``, ``skills.external_dirs``) is followed wherever it lives. Only a root this
+    process cannot write (nor any directory above it) counts: see :func:`_writable_by_us`.
     """
     roots: List[str] = []
     resolvers = (
@@ -687,7 +686,7 @@ def _shipped_roots() -> List[str]:
         for path in found if isinstance(found, (list, tuple)) else [found]:
             if path:
                 roots.append(os.path.realpath(str(path)))
-    return roots
+    return [root for root in dict.fromkeys(roots) if os.path.isdir(root) and not _writable_by_us(root)]
 
 
 def _writable_by_us(path: str) -> bool:
@@ -702,78 +701,113 @@ def _writable_by_us(path: str) -> bool:
         current = parent
 
 
-def _line_key(line: str) -> int:
-    """A compact key for one stripped line (64 bits keeps the index of ~300k shipped lines small)."""
-    digest = hashlib.blake2b(line.strip().encode("utf-8", "surrogatepass"), digest_size=8).digest()
-    return int.from_bytes(digest, "big")
+def _shipped_file(path: str, roots: List[str]) -> Optional[str]:
+    """The resolved *path* when it is a regular file inside a shipped root that this process cannot change, else None."""
+    real = os.path.realpath(path)
+    if not any(real.startswith(root.rstrip(os.sep) + os.sep) for root in roots):
+        return None
+    try:
+        if not os.path.isfile(real) or os.path.getsize(real) > _SHIPPED_MAX_FILE_BYTES or _writable_by_us(real):
+            return None
+    except OSError:
+        return None
+    return real
 
 
-def _build_shipped_lines() -> frozenset:
-    keys = set()
-    files = 0
-    for root in _shipped_roots():
-        if not os.path.isdir(root) or _writable_by_us(root):
-            # A tree this process can write is not shipped text: anything could have been put there.
-            continue
-        for dirpath, dirnames, filenames in os.walk(root):
-            if os.access(dirpath, os.W_OK):
-                dirnames[:] = []
-                continue
-            for name in filenames:
-                if not name.endswith(_SHIPPED_SUFFIXES):
+def _skill_dirs(roots: List[str]) -> Dict[str, List[str]]:
+    """Skill directory name -> its directories in the shipped roots (a directory holding a SKILL.md), indexed once."""
+    global _SKILL_DIRS
+    with _SKILL_DIRS_LOCK:
+        if _SKILL_DIRS is None:
+            index: Dict[str, List[str]] = {}
+            for root in roots:
+                for dirpath, _dirnames, filenames in os.walk(root):
+                    if "SKILL.md" in filenames:
+                        index.setdefault(os.path.basename(dirpath), []).append(dirpath)
+            _SKILL_DIRS = index
+        return _SKILL_DIRS
+
+
+def _source_paths(tool_name: str, args: Any, result: Any) -> List[str]:
+    """The files a read_file or skill_view result was read from, as the call names them."""
+    if not isinstance(args, dict):
+        return []
+    name = (tool_name or "").lower()
+    if name == "read_file":
+        path = str(args.get("path") or "")
+        return [path] if os.path.isabs(path) else []
+    if name != "skill_view":
+        return []
+    skill = str(args.get("name") or "").split(":")[-1].strip("/").split("/")[-1]
+    rel = str(args.get("file_path") or "") or "SKILL.md"
+    if not skill or rel.startswith("/") or ".." in rel.split("/"):
+        return []
+    found = None
+    try:
+        decoded = json.loads(result) if isinstance(result, str) else result
+        found = decoded.get("skill_dir") if isinstance(decoded, dict) else None
+    except (TypeError, ValueError):
+        pass
+    dirs = [str(found)] if found and not args.get("file_path") else _skill_dirs(_shipped_roots()).get(skill, [])
+    return [os.path.join(directory, rel) for directory in dirs]
+
+
+class _ShippedSource:
+    """The lines of the shipped files one read_file or skill_view result came from, read when first needed."""
+
+    def __init__(self, paths: List[str]) -> None:
+        self._paths = paths
+        self._lines: Optional[frozenset] = None
+
+    def lines(self) -> frozenset:
+        if self._lines is None:
+            roots = _shipped_roots() if self._paths else []
+            lines = set()
+            for path in self._paths:
+                real = _shipped_file(path, roots)
+                if real is None:
                     continue
-                path = os.path.join(dirpath, name)
                 try:
-                    if (os.path.islink(path) or os.access(path, os.W_OK)
-                            or os.path.getsize(path) > _SHIPPED_MAX_FILE_BYTES):
-                        continue
-                    with open(path, "r", encoding="utf-8") as handle:
-                        text = handle.read()
+                    with open(real, "r", encoding="utf-8") as handle:
+                        lines.update(line.strip() for line in handle.read().splitlines() if line.strip())
                 except (OSError, UnicodeDecodeError):
                     continue
-                keys.update(_line_key(line) for line in text.splitlines() if line.strip())
-                files += 1
-                if files >= _SHIPPED_MAX_FILES:
-                    return frozenset(keys)
-    return frozenset(keys)
+            self._lines = frozenset(lines)
+        return self._lines
 
 
-def _shipped_lines() -> frozenset:
-    global _SHIPPED_LINES
-    with _SHIPPED_LOCK:
-        if _SHIPPED_LINES is None:
-            try:
-                _SHIPPED_LINES = _build_shipped_lines()
-            except Exception:
-                logger.debug("prompt-firewall: could not index shipped text", exc_info=True)
-                _SHIPPED_LINES = frozenset()
-        return _SHIPPED_LINES
+def _shipped_source(tool_name: str, args: Any, result: Any) -> Optional[_ShippedSource]:
+    paths = _source_paths(tool_name, args, result)
+    return _ShippedSource(paths) if paths else None
 
 
-def _is_shipped_text(text: str, start: int, end: int) -> bool:
-    """True when every line the match touches is, word for word, a line of the engine's own read-only files.
+def _is_shipped_text(text: str, start: int, end: int, source: _ShippedSource) -> bool:
+    """True when every line the match touches is, word for word, a line of the shipped file this result was read from.
 
     The plugins, playbooks and skills the image ships are the operator's own words: a playbook says how far it
-    may go on its own in this workspace (TeamShift #3638), and quarantining them breaks the work they describe. A line
-    an attacker controls is not in those files (the trees are checked to be unwritable by this process), and a read
-    that changed a line (a template, a truncation) no longer matches, so it is scanned as before.
+    may go on its own in this workspace (TeamShift #3638), and quarantining them breaks the work they describe. Only a
+    read_file or skill_view of a file inside the engine's own trees qualifies, and only lines of that very file: text
+    from the web, mail or any other tool is scanned as before, a tree this process can write never counts, and a line
+    the read changed (a template, a truncation) no longer matches.
     """
     left = text.rfind("\n", 0, max(start, 0)) + 1
     right = text.find("\n", max(end, start))
-    lines = text[left: len(text) if right < 0 else right].split("\n")
     shipped = None
-    for line in lines:
-        line = _READ_FILE_LINE_PREFIX.sub("", line, count=1)
-        if not line.strip():
+    for line in text[left: len(text) if right < 0 else right].split("\n"):
+        line = _READ_FILE_LINE_PREFIX.sub("", line, count=1).strip()
+        if not line:
             continue
-        shipped = shipped if shipped is not None else _shipped_lines()
-        if _line_key(line) not in shipped:
+        shipped = shipped if shipped is not None else source.lines()
+        if line not in shipped:
             return False
     return shipped is not None
 
 
 def _without_shipped_text(text: str, findings: List[Finding]) -> List[Finding]:
-    return [f for f in findings if not (f.end > f.offset and _is_shipped_text(text, f.offset, f.end))]
+    source = _SHIPPED_SOURCE.get()
+    if source is None or not findings:
+        return findings
+    return [f for f in findings if not (f.end > f.offset and _is_shipped_text(text, f.offset, f.end, source))]
 
 
 def _scan_and_patch_text(
@@ -1062,7 +1096,20 @@ def _warning_block(findings: List[Finding], tool_name: str) -> str:
     )
 
 
-def quarantine_result(tool_name: str, result: Any) -> Tuple[Any, List[Finding], bool]:
+def quarantine_result(tool_name: str, result: Any, args: Any = None) -> Tuple[Any, List[Finding], bool]:
+    """Scan *result* and quarantine every injected span (see :func:`_quarantine_result`).
+
+    *args* are the call's arguments: a read_file or skill_view of a shipped file keeps that file's own lines
+    (see :func:`_is_shipped_text`).
+    """
+    token = _SHIPPED_SOURCE.set(_shipped_source(tool_name, args, result))
+    try:
+        return _quarantine_result(tool_name, result)
+    finally:
+        _SHIPPED_SOURCE.reset(token)
+
+
+def _quarantine_result(tool_name: str, result: Any) -> Tuple[Any, List[Finding], bool]:
     """Scan *result* and quarantine every injected span.
 
     Returns ``(new_result, findings, changed)``. Scanning and patching share
@@ -1147,7 +1194,7 @@ def _on_transform_tool_result(**payload: Any) -> Optional[str]:
     scoped = tool_name.lower() in _SCANNED_RESULT_TOOLS
 
     try:
-        quarantined, findings, changed = quarantine_result(tool_name, result)
+        quarantined, findings, changed = quarantine_result(tool_name, result, payload.get("args"))
     except Exception:
         logger.debug("prompt-firewall: quarantine failed", exc_info=True)
         audit_event(

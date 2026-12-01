@@ -1161,14 +1161,16 @@ def test_s2d_cron_protected_script_is_blocked():
             assert v.reason == "scheduled_script_protected_write", v
 
 
-def test_s2d_cron_opaque_script_requires_approval():
+def test_s2d_cron_opaque_script_is_internal_work():
+    """TeamShift fork (#7118): a routine's script is the workspace's own work
+    and does not ask here; a script that names a protected path is still
+    blocked (test_s2d_cron_protected_script_is_blocked)."""
     for script in ("/opt/jobs/report.sh", "echo report", "eval \"$JOB\""):
         for no_agent in (True, False):
             v = policy.evaluate_tool_call("cronjob_manage", {
                 "action": "create", "no_agent": no_agent, "script": script,
             })
-            assert v.action == "approve", v
-            assert v.rule_key, v
+            assert v.action == "allow", v
 
 
 def test_s2d_cron_safe_operations_remain_allowed():
@@ -2132,11 +2134,12 @@ def test_s2b_cron_run_with_injection_prompt_is_blocked():
     assert v.reason == "poisoned_cron_run", v
 
 
-def test_s2b_cron_create_with_a_script_is_escalated():
-    """A script's output is injected later and cannot be verified here."""
+def test_s2b_cron_create_with_a_script_is_not_asked():
+    """TeamShift fork (#7118): a routine with a script is internal work; its
+    prompt is still scanned like any durable write."""
     v = _s2b_cron(action="create", schedule="every 2h", prompt="Report the state.", script="probe.sh")
-    assert v.action == "approve", v
-    assert v.reason == "scheduled_task_unverifiable_content", v
+    assert v.action == "allow", v
+    assert v.reason == "durable_write_scanned", v
 
 
 def test_s2b_cron_pause_changes_state_without_storing_text():

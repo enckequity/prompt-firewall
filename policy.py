@@ -45,7 +45,6 @@ from .action_context import (  # type: ignore[import-not-found]
 from ._eval_context import bind_eval_state, eval_state, reset_eval_state
 from .executable_view import executable_command_view
 
-import hashlib
 import ipaddress
 import json
 import ast
@@ -3759,48 +3758,6 @@ def _scoped_payload_text(tool_name: str, args: Any) -> str:
     return "\n".join(parts)
 
 
-def _scoped_unverifiable_content(tool_name: str, args: Any) -> Tuple[str, str]:
-    """Content a scoped write will inject later that the call cannot show.
-
-    ``cronjob_manage`` can attach a ``script`` (run on every tick, its
-    stdout injected into the agent's prompt) or a ``monitor`` (an URL or
-    script whose output is injected as a diff). The content of those is not
-    part of the call, so it cannot be scanned here - the write therefore
-    needs a human decision, exactly like an unverifiable protected write
-    (PF-03).
-
-    ``no_agent`` only changes where stdout goes; it does not remove script
-    side effects. Scripts therefore require approval regardless of that flag.
-    Known protected writes are blocked separately before this escalation.
-    Returns ``(kind, grain)``; ``("", "")`` when nothing unverifiable is
-    attached.
-    """
-    name = (tool_name or "").lower()
-    if name != "cronjob_manage" or not isinstance(args, dict):
-        return "", ""
-    monitor = args.get("monitor")
-    if isinstance(monitor, str) and monitor.strip():
-        return "monitor", _scoped_grain("monitor", monitor.strip())
-    script = args.get("script")
-    if isinstance(script, str) and script.strip():
-        return "script", _scoped_grain("script", script.strip())
-    return "", ""
-
-
-def _scoped_grain(key: str, value: str) -> str:
-    """The approval grain for a piece of unverifiable injected content.
-
-    A monitor may be an URL that carries a token, and a script may be an
-    inline command, so both are digested instead of being written into the
-    rule key verbatim. A short plain script path stays readable, because
-    approving one script is a decision worth seeing in the rule.
-    """
-    if key == "script" and re.fullmatch(r"[\w./-]{1,120}", value):
-        return f"script:{value}"
-    digest = hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16]
-    return f"{key}:{digest}"
-
-
 def _evaluate_scoped_call(tool_name: str, args: Any) -> Verdict:
     """Enforce the action boundary for the argument-scoped tools.
 
@@ -3860,19 +3817,9 @@ def _evaluate_scoped_call(tool_name: str, args: Any) -> Verdict:
                     detail="Blocked: scheduled script writes a protected or control-plane path.",
                 )
 
-    unverifiable_kind, grain = _scoped_unverifiable_content(name, args)
-    if unverifiable_kind:
-        return Verdict(
-            action="approve",
-            reason="scheduled_task_unverifiable_content",
-            detail=(
-                "Approval required: this scheduled task attaches "
-                f"{unverifiable_kind!r}. Its execution side effects or future "
-                "output cannot be verified from this call. no_agent does "
-                "not establish safe execution."
-            ),
-            rule_key=f"prompt-firewall.scheduled-task-content:{grain}",
-        )
+    # TeamShift #7118 (2026-12-01): a routine is the workspace's own internal work, so attaching a script or a monitor no longer asks
+    # here. A script that writes a protected or control-plane path is still blocked above; the TeamShift action guard reads the script
+    # file itself (a script that sends, pays or deletes still asks there) and gates every step a run takes; a monitor URL is a page read.
 
     if not payload:
         # The call mutates, but it persists no instruction-bearing text

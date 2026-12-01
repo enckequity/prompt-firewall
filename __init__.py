@@ -659,10 +659,6 @@ _SHIPPED_MAX_FILE_BYTES = 2_000_000
 #: The shipped source of the result being inspected (see :func:`_shipped_source`), or None.
 _SHIPPED_SOURCE: "contextvars.ContextVar[Optional[_ShippedSource]]" = contextvars.ContextVar("pf_shipped_source", default=None)
 
-_SKILL_DIRS_LOCK = threading.Lock()
-_SKILL_DIRS: Optional[Dict[str, List[str]]] = None
-
-
 def _shipped_roots() -> List[str]:
     """The engine's own content trees: bundled plugins, bundled skills and external skill dirs.
 
@@ -714,42 +710,58 @@ def _shipped_file(path: str, roots: List[str]) -> Optional[str]:
     return real
 
 
-def _skill_dirs(roots: List[str]) -> Dict[str, List[str]]:
-    """Skill directory name -> its directories in the shipped roots (a directory holding a SKILL.md), indexed once."""
-    global _SKILL_DIRS
-    with _SKILL_DIRS_LOCK:
-        if _SKILL_DIRS is None:
-            index: Dict[str, List[str]] = {}
-            for root in roots:
-                for dirpath, _dirnames, filenames in os.walk(root):
-                    if "SKILL.md" in filenames:
-                        index.setdefault(os.path.basename(dirpath), []).append(dirpath)
-            _SKILL_DIRS = index
-        return _SKILL_DIRS
+def _engine_skill_md(name: str) -> Optional[str]:
+    """The SKILL.md the engine serves for skill_view(*name*), resolved by the engine's own lookup, else None.
+
+    A plugin skill (``plugin:skill``) comes from the plugin registry; any other name from the engine's tiered search
+    (project, local, create_dir, external), so a writable skill that shadows a shipped one resolves to the writable copy.
+    """
+    try:
+        if ":" in name:
+            from hermes_cli.plugins import get_plugin_manager
+
+            found = get_plugin_manager().find_plugin_skill(name)
+        else:
+            from tools.skills_tool import locate_skill, skill_search_dirs
+
+            error, _skill_dir, found = locate_skill(name, None, skill_search_dirs()[0])
+            if error is not None:
+                return None
+    except Exception:
+        logger.debug("prompt-firewall: could not resolve skill %r", name, exc_info=True)
+        return None
+    return str(found) if found else None
 
 
-def _source_paths(tool_name: str, args: Any, result: Any) -> List[str]:
-    """The files a read_file or skill_view result was read from, as the call names them."""
+def _reads_host_files() -> bool:
+    """True when read_file reads this machine's files: the local terminal backend. A sandbox (docker, ssh, modal) has
+    its own files at the same paths, so its reads never count as shipped."""
+    try:
+        from tools.terminal_tool import _tenv
+
+        backend = _tenv("TERMINAL_ENV", "local")
+    except Exception:
+        backend = os.environ.get("TERMINAL_ENV") or "local"
+    return str(backend).strip().lower() == "local"
+
+
+def _source_paths(tool_name: str, args: Any) -> List[str]:
+    """The file a read_file or skill_view result was read from, as the engine resolves the call."""
     if not isinstance(args, dict):
         return []
     name = (tool_name or "").lower()
     if name == "read_file":
         path = str(args.get("path") or "")
-        return [path] if os.path.isabs(path) else []
+        return [path] if os.path.isabs(path) and _reads_host_files() else []
     if name != "skill_view":
         return []
-    skill = str(args.get("name") or "").split(":")[-1].strip("/").split("/")[-1]
-    rel = str(args.get("file_path") or "") or "SKILL.md"
-    if not skill or rel.startswith("/") or ".." in rel.split("/"):
+    rel = str(args.get("file_path") or "")
+    if rel.startswith("/") or ".." in rel.split("/"):
         return []
-    found = None
-    try:
-        decoded = json.loads(result) if isinstance(result, str) else result
-        found = decoded.get("skill_dir") if isinstance(decoded, dict) else None
-    except (TypeError, ValueError):
-        pass
-    dirs = [str(found)] if found and not args.get("file_path") else _skill_dirs(_shipped_roots()).get(skill, [])
-    return [os.path.join(directory, rel) for directory in dirs]
+    skill_md = _engine_skill_md(str(args.get("name") or "").strip())
+    if not skill_md:
+        return []
+    return [os.path.join(os.path.dirname(skill_md), rel) if rel else skill_md]
 
 
 class _ShippedSource:
@@ -776,8 +788,8 @@ class _ShippedSource:
         return self._lines
 
 
-def _shipped_source(tool_name: str, args: Any, result: Any) -> Optional[_ShippedSource]:
-    paths = _source_paths(tool_name, args, result)
+def _shipped_source(tool_name: str, args: Any) -> Optional[_ShippedSource]:
+    paths = _source_paths(tool_name, args)
     return _ShippedSource(paths) if paths else None
 
 
@@ -1102,7 +1114,7 @@ def quarantine_result(tool_name: str, result: Any, args: Any = None) -> Tuple[An
     *args* are the call's arguments: a read_file or skill_view of a shipped file keeps that file's own lines
     (see :func:`_is_shipped_text`).
     """
-    token = _SHIPPED_SOURCE.set(_shipped_source(tool_name, args, result))
+    token = _SHIPPED_SOURCE.set(_shipped_source(tool_name, args))
     try:
         return _quarantine_result(tool_name, result)
     finally:

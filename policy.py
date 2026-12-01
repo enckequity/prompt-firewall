@@ -3818,8 +3818,8 @@ def _evaluate_scoped_call(tool_name: str, args: Any) -> Verdict:
                 )
 
     # TeamShift #7118 (2026-12-01): a routine is the workspace's own internal work, so attaching a script or a monitor no longer asks
-    # here. A script that writes a protected or control-plane path is still blocked above; the TeamShift action guard reads the script
-    # file itself (a script that sends, pays or deletes still asks there) and gates every step a run takes; a monitor URL is a page read.
+    # here. A script that writes a protected or control-plane path is still blocked above; the TeamShift action guard asks before any
+    # routine that runs a script or monitor script and gates every step an agent routine takes; a monitor URL is a page read.
 
     if not payload:
         # The call mutates, but it persists no instruction-bearing text

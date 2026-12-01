@@ -47,11 +47,18 @@ def test_the_guards_own_state_hermes_config_and_skills_stay_protected(monkeypatc
 
 def test_the_do_not_contact_list_and_routine_control_files_stay_protected(monkeypatch, tmp_path):
     home = _home(monkeypatch, tmp_path)
-    for rel in ("gtm/do-not-contact.csv", "life/do_not_contact.csv", "marketing/DoNotContact.md", "paid-ads/test-policy.md", "growth/kpis.md",
+    for rel in ("gtm/do-not-contact.csv", "life/do_not_contact.csv", "marketing/DoNotContact.md", "paid-ads/test-policy.md",
                 "owner-routines-101/jobs.json", "owner-work/state.md", "owner-work.md"):
         assert policy.is_protected_path(str(home / rel)), rel
         verdict = policy.evaluate_tool_call("write_file", {"path": str(home / rel), "content": "x"})
         assert verdict.action != "allow", (rel, verdict)
+
+
+def test_the_kpi_notes_are_the_workspaces_own_file(monkeypatch, tmp_path):
+    # TeamShift #6414: growth/kpis.md holds the workspace's targets and priorities; writing it asks no one.
+    home = _home(monkeypatch, tmp_path)
+    assert not policy.is_protected_path(str(home / "growth" / "kpis.md"))
+    assert policy.evaluate_tool_call("write_file", {"path": str(home / "growth" / "kpis.md"), "content": "## Revenue priorities"}).action == "allow"
 
 
 def test_state_files_databases_locks_and_root_files_stay_protected(monkeypatch, tmp_path):

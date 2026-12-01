@@ -879,7 +879,8 @@ _OWN_DATA_DENY_FILE = re.compile(
 _OWN_DATA_MARKS = re.compile(r"[*?\[\]{}$`~!;&|<>\n\\\"']")
 #: The do-not-contact list and the routines' control files change only with the person's OK (the guard enforces the same names, #6303).
 _OWN_CONTROL = re.compile(
-    r"(?:do[-_]?not[-_]?contact|(?:^|/)(?:paid-ads/test-policy|growth/kpis)\.md$"
+    # growth/kpis.md is the workspace's own notes on targets and priorities, not a control file (TeamShift #6414, 2026-12-01)
+    r"(?:do[-_]?not[-_]?contact|(?:^|/)paid-ads/test-policy\.md$"
     # consent and approval ledgers kept in ordinary folders: a record of what people agreed to is not freely editable, appends included
     r"|(?:^|/)lifeadmin/(?:[^/]+/)*[^/]*\.jsonl$|(?:^|/)life/sitter-packet[^/]*$|(?:^|/)safeguard/)",
     re.I,

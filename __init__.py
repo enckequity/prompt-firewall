@@ -38,6 +38,7 @@ Design constraints (from the operator's brief)
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -604,6 +605,136 @@ def _scan_windows(text: str, covered: int) -> List[Finding]:
     return findings
 
 
+# --------------------------------------------------------------------------- #
+# Shipped text
+# --------------------------------------------------------------------------- #
+
+#: A read_file line prefix (``   42|``): the engine numbers every line it returns.
+_READ_FILE_LINE_PREFIX = re.compile(r"^\s*\d+\|")
+
+#: Text files whose lines count as shipped text.
+_SHIPPED_SUFFIXES = (".md", ".txt", ".yaml", ".yml")
+
+#: Bounds on indexing the shipped trees, so a huge tree costs bounded work.
+#: Past them a line is simply not known as shipped and is scanned as before.
+_SHIPPED_MAX_FILES = 50_000
+_SHIPPED_MAX_FILE_BYTES = 2_000_000
+
+_SHIPPED_LOCK = threading.Lock()
+_SHIPPED_LINES: Optional[frozenset] = None
+
+
+def _shipped_roots() -> List[str]:
+    """The engine's own read-only content trees: bundled plugins, bundled skills and external skill dirs.
+
+    Resolved through the engine itself, so a packaged install (``HERMES_BUNDLED_PLUGINS``,
+    ``HERMES_BUNDLED_SKILLS``, ``skills.external_dirs``) is followed wherever it lives.
+    """
+    roots: List[str] = []
+    resolvers = (
+        ("hermes_cli.plugins", "get_bundled_plugins_dir"),
+        ("hermes_constants", "get_bundled_skills_dir"),
+        ("agent.skill_utils", "get_external_skills_dirs"),
+    )
+    for module_name, attr in resolvers:
+        try:
+            module = __import__(module_name, fromlist=[attr])
+            found = getattr(module, attr)()
+        except Exception:
+            logger.debug("prompt-firewall: %s.%s unavailable", module_name, attr, exc_info=True)
+            continue
+        for path in found if isinstance(found, (list, tuple)) else [found]:
+            if path:
+                roots.append(os.path.realpath(str(path)))
+    return roots
+
+
+def _writable_by_us(path: str) -> bool:
+    """True when this process could change *path* or any directory above it."""
+    current = path
+    while True:
+        if os.access(current, os.W_OK):
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+
+def _line_key(line: str) -> int:
+    """A compact key for one stripped line (64 bits keeps the index of ~300k shipped lines small)."""
+    digest = hashlib.blake2b(line.strip().encode("utf-8", "surrogatepass"), digest_size=8).digest()
+    return int.from_bytes(digest, "big")
+
+
+def _build_shipped_lines() -> frozenset:
+    keys = set()
+    files = 0
+    for root in _shipped_roots():
+        if not os.path.isdir(root) or _writable_by_us(root):
+            # A tree this process can write is not shipped text: anything could have been put there.
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            if os.access(dirpath, os.W_OK):
+                dirnames[:] = []
+                continue
+            for name in filenames:
+                if not name.endswith(_SHIPPED_SUFFIXES):
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    if (os.path.islink(path) or os.access(path, os.W_OK)
+                            or os.path.getsize(path) > _SHIPPED_MAX_FILE_BYTES):
+                        continue
+                    with open(path, "r", encoding="utf-8") as handle:
+                        text = handle.read()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                keys.update(_line_key(line) for line in text.splitlines() if line.strip())
+                files += 1
+                if files >= _SHIPPED_MAX_FILES:
+                    return frozenset(keys)
+    return frozenset(keys)
+
+
+def _shipped_lines() -> frozenset:
+    global _SHIPPED_LINES
+    with _SHIPPED_LOCK:
+        if _SHIPPED_LINES is None:
+            try:
+                _SHIPPED_LINES = _build_shipped_lines()
+            except Exception:
+                logger.debug("prompt-firewall: could not index shipped text", exc_info=True)
+                _SHIPPED_LINES = frozenset()
+        return _SHIPPED_LINES
+
+
+def _is_shipped_text(text: str, start: int, end: int) -> bool:
+    """True when every line the match touches is, word for word, a line of the engine's own read-only files.
+
+    The plugins, playbooks and skills the image ships are the operator's own words: they say things like "runs
+    without asking only as far as this workspace allows", and quarantining them breaks the work they describe. A line
+    an attacker controls is not in those files (the trees are checked to be unwritable by this process), and a read
+    that changed a line (a template, a truncation) no longer matches, so it is scanned as before.
+    """
+    left = text.rfind("\n", 0, max(start, 0)) + 1
+    right = text.find("\n", max(end, start))
+    lines = text[left: len(text) if right < 0 else right].split("\n")
+    shipped = None
+    for line in lines:
+        line = _READ_FILE_LINE_PREFIX.sub("", line, count=1)
+        if not line.strip():
+            continue
+        shipped = shipped if shipped is not None else _shipped_lines()
+        if _line_key(line) not in shipped:
+            return False
+    return shipped is not None
+
+
+def _without_shipped_text(text: str, findings: List[Finding]) -> List[Finding]:
+    return [f for f in findings if not (f.end > f.offset and _is_shipped_text(text, f.offset, f.end))]
+
+
 def _scan_and_patch_text(
     text: str, budget: int, long_fence: bool = True
 ) -> Tuple[str, List[Finding], bool]:
@@ -624,7 +755,7 @@ def _scan_and_patch_text(
 
     total = len(text)
     covered = min(total, budget)
-    findings = _scan_windows(text, covered)
+    findings = _without_shipped_text(text, _scan_windows(text, covered))
     strong = _strong(findings)
     inspected = text[:covered]
 

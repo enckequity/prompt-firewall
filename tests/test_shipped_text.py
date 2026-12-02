@@ -198,3 +198,34 @@ def test_a_mount_of_links_into_another_read_only_tree_is_shipped(tmp_path, monke
         assert changed and _bypass(findings)
     finally:
         _restore(tmp_path / "image")
+
+
+
+def test_a_writable_tree_or_a_link_to_a_tree_above_never_vouches_for_its_links(tmp_path, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("root can write every path, so no tree is shipped")
+    import types
+    shipped = tmp_path / "image" / "other-read-only"
+    shipped.mkdir(parents=True)
+    (shipped / "notes.md").write_text(PLAYBOOK)
+    writable = tmp_path / "home" / "plugins"
+    writable.mkdir(parents=True)
+    (writable / "linked").symlink_to(shipped)  # the agent could make this link: a writable tree's links count for nothing
+    mount = tmp_path / "image" / "plugins"
+    mount.mkdir()
+    (mount / "up").symlink_to(tmp_path / "image")  # a link to a tree that holds the mount itself
+    _above_tmp_is_root_owned(monkeypatch, tmp_path)
+    plugins_mod = types.ModuleType("hermes_cli.plugins")
+    plugins_mod.get_bundled_plugins_dir = lambda: str(mount)
+    skills_mod = types.ModuleType("agent.skill_utils")
+    skills_mod.get_external_skills_dirs = lambda: [str(writable)]
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugins", plugins_mod)
+    monkeypatch.setitem(sys.modules, "agent", types.ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.skill_utils", skills_mod)
+    _read_only(tmp_path / "image")
+    try:
+        roots = pf._shipped_roots()
+        assert os.path.realpath(str(shipped)) not in roots and os.path.realpath(str(tmp_path / "image")) not in roots
+    finally:
+        _restore(tmp_path / "image")

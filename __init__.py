@@ -641,7 +641,25 @@ def _shipped_roots() -> List[str]:
         for path in found if isinstance(found, (list, tuple)) else [found]:
             if path:
                 roots.append(os.path.realpath(str(path)))
+                roots.extend(_linked_entries(str(path)))
     return [root for root in dict.fromkeys(roots) if os.path.isdir(root) and not _writable_by_us(root)]
+
+
+def _linked_entries(path: str) -> List[str]:
+    """Where each linked entry of a content tree resolves (TeamShift #7273, #7611): a read-only mount whose plugin entries link into
+    another image tree (/opt/hermes/plugins/<name> -> /opt/teamshift/image-bundled-plugins/<name>) serves files that resolve outside the
+    mount itself. Each target is a root only when it too cannot be changed by this process (the caller's check)."""
+    targets: List[str] = []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    target = os.path.realpath(entry.path)
+                    if os.path.isdir(target) and os.path.dirname(target) != target:  # never a filesystem root
+                        targets.append(target)
+    except OSError:
+        logger.debug("prompt-firewall: could not list %s", path, exc_info=True)
+    return targets
 
 
 def _writable_by_us(path: str) -> bool:

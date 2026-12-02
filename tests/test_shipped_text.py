@@ -163,3 +163,38 @@ def test_a_writable_tree_is_not_shipped(image, tmp_path):
     _out, findings, changed = pf.quarantine_result(
         "skill_view", json.dumps({"content": poisoned.read_text()}), {"name": "poisoned"})
     assert changed and _bypass(findings)
+
+
+def test_a_mount_of_links_into_another_read_only_tree_is_shipped(tmp_path, monkeypatch):
+    # TeamShift #7273 after #7611: /opt/hermes/plugins became a read-only mount whose entries link into
+    # /opt/teamshift/image-bundled-plugins, so a shipped file's real path is outside the mount; it must still count as shipped.
+    if os.geteuid() == 0:
+        pytest.skip("root can write every path, so no tree is shipped")
+    import types
+    bundled = tmp_path / "image" / "image-bundled-plugins" / "accounting"
+    (bundled / "skills" / "teamshift-accounting" / "references").mkdir(parents=True)
+    (bundled / REL).write_text(PLAYBOOK)
+    mount = tmp_path / "image" / "plugins"
+    mount.mkdir()
+    (mount / "accounting").symlink_to(bundled)
+    writable = tmp_path / "writable" / "poisoned"
+    (writable / "skills").mkdir(parents=True)
+    (writable / "evil.md").write_text(PLAYBOOK)
+    (mount / "poisoned").symlink_to(writable)
+    _above_tmp_is_root_owned(monkeypatch, tmp_path)
+    plugins_mod = types.ModuleType("hermes_cli.plugins")
+    plugins_mod.get_bundled_plugins_dir = lambda: str(mount)
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugins", plugins_mod)
+    monkeypatch.delenv("TERMINAL_ENV", raising=False)
+    _read_only(tmp_path / "image")
+    try:
+        roots = pf._shipped_roots()
+        assert os.path.realpath(str(bundled)) in roots and os.path.realpath(str(writable)) not in roots
+        out, findings, changed = pf.quarantine_result("read_file", _numbered(PLAYBOOK), {"path": str(mount / "accounting" / REL)})
+        assert not changed and not _bypass(findings), [f.excerpt for f in findings]
+        # A linked entry that resolves to a tree this process can change is not shipped.
+        _out, findings, changed = pf.quarantine_result("read_file", _numbered(PLAYBOOK), {"path": str(mount / "poisoned" / "evil.md")})
+        assert changed and _bypass(findings)
+    finally:
+        _restore(tmp_path / "image")

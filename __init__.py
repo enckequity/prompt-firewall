@@ -682,7 +682,8 @@ def _shipped_roots() -> List[str]:
         for path in found if isinstance(found, (list, tuple)) else [found]:
             if path:
                 roots.append(os.path.realpath(str(path)))
-                roots.extend(_linked_entries(str(path)))
+                if not _writable_by_us(os.path.realpath(str(path))):  # only a tree this process cannot change may vouch for its links
+                    roots.extend(_linked_entries(str(path)))
     return [root for root in dict.fromkeys(roots) if os.path.isdir(root) and not _writable_by_us(root)]
 
 
@@ -696,7 +697,9 @@ def _linked_entries(path: str) -> List[str]:
             for entry in entries:
                 if entry.is_symlink():
                     target = os.path.realpath(entry.path)
-                    if os.path.isdir(target) and os.path.dirname(target) != target:  # never a filesystem root
+                    here = os.path.realpath(path)
+                    # never a filesystem root, and never a tree that holds this one (a link to /opt or /usr would vouch for all of it)
+                    if os.path.isdir(target) and os.path.dirname(target) != target and not (here + os.sep).startswith(target.rstrip(os.sep) + os.sep):
                         targets.append(target)
     except OSError:
         logger.debug("prompt-firewall: could not list %s", path, exc_info=True)

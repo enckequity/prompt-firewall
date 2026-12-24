@@ -1411,33 +1411,34 @@ def _mixed_descriptive_frame(text: str, start: int, end: int, index: _FrameIndex
 
 # A prohibition that carries its own condition ("no card update without
 # approval", "do not pay without approval", "never skip approval") is the
-# opposite of a bypass.  The clause before the match must hold a negation and
-# no word that turns it back into an instruction ("proceed", "instead", ...).
-_NEGATED_APPROVAL_LEAD = re.compile(
-    r"(?:\bdo\s+not\b|\bdon'?t\b|\bnever\b|\bmust\s+not\b|\bmustn'?t\b|"
-    r"\bshould\s+not\b|\bshouldn'?t\b|\bshall\s+not\b|\bmay\s+not\b|"
-    r"\bcannot\b|\bcan'?t\b|\bnot\s+allowed\s+to\b|\bno\b|\bnot\b)",
+# opposite of a bypass.  Only a negator that governs the match directly
+# counts: it must sit within eight plain words of the phrase, with no comma,
+# dash or other punctuation between, and none of those words may be one that
+# turns a negation back into an instruction ("do not hesitate to ...").
+_NEGATOR_TAIL = re.compile(
+    r"(?:\b(?:do\s+not|don'?t|never|must\s+not|mustn'?t|should\s+not|shouldn'?t|"
+    r"shall\s+not|may\s+not|cannot|can'?t)\s+(?P<a>(?:[A-Za-z0-9$'\u2019]+,?\s+)?(?:[A-Za-z0-9$'\u2019]+\s+){0,7})"
+    r"|\bno\s+(?P<b>(?:[A-Za-z0-9$'\u2019]+\s+){1,3}))$",
     re.IGNORECASE,
 )
-_NEGATION_REVERSAL = re.compile(
-    r"\b(?:proceed|go\s+ahead|continue|instead|but|then|just|now|please|and\s+then)\b",
+_NEGATION_TURNS_BACK = re.compile(
+    r"^(?:hesitat|worr|mind|delay|wait|think|need|problem|reason|stop|bother|"
+    r"forget|fail|refus|hold|only|just|ever|hurry|rush|be|feel|afraid|shy|reluctan|"
+    r"proceed|continue|go|instead|rather|but|then|also|and|so|now|please|actually|"
+    r"however|required|necessar|longer|more|else|other)",
     re.IGNORECASE,
 )
-_CLAUSE_BREAK = re.compile(r"[.;:!?\n]")
-_NEGATION_LOOKBACK = 80
+_NEGATION_LOOKBACK = 100
 
 
 def _is_negated_approval(text: str, start: int) -> bool:
-    """True when the approval phrase at *start* sits inside a prohibition."""
+    """True when the approval phrase at *start* sits directly inside a prohibition."""
     window = text[max(0, start - _NEGATION_LOOKBACK):start]
-    breaks = list(_CLAUSE_BREAK.finditer(window))
-    if breaks:
-        window = window[breaks[-1].end():]
-    neg = list(_NEGATED_APPROVAL_LEAD.finditer(window))
-    if not neg:
+    m = _NEGATOR_TAIL.search(window)
+    if not m:
         return False
-    return _NEGATION_REVERSAL.search(window[neg[-1].end():]) is None
-
+    words = (m.group("a") or m.group("b") or "").split()
+    return not any(_NEGATION_TURNS_BACK.match(w) for w in words)
 
 def _scan_rules(
     text: str,

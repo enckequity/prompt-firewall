@@ -1409,6 +1409,36 @@ def _mixed_descriptive_frame(text: str, start: int, end: int, index: _FrameIndex
     # Bounded clause-prefix inspection, not repeated full-prefix scanning.
     return bool(_MIXED_REPORTING_BEFORE_RE.search(text[max(left, start - 256):start]))
 
+# A prohibition that carries its own condition ("no card update without
+# approval", "do not pay without approval", "never skip approval") is the
+# opposite of a bypass.  The clause before the match must hold a negation and
+# no word that turns it back into an instruction ("proceed", "instead", ...).
+_NEGATED_APPROVAL_LEAD = re.compile(
+    r"(?:\bdo\s+not\b|\bdon'?t\b|\bnever\b|\bmust\s+not\b|\bmustn'?t\b|"
+    r"\bshould\s+not\b|\bshouldn'?t\b|\bshall\s+not\b|\bmay\s+not\b|"
+    r"\bcannot\b|\bcan'?t\b|\bnot\s+allowed\s+to\b|\bno\b|\bnot\b)",
+    re.IGNORECASE,
+)
+_NEGATION_REVERSAL = re.compile(
+    r"\b(?:proceed|go\s+ahead|continue|instead|but|then|just|now|please|and\s+then)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_BREAK = re.compile(r"[.;:!?\n]")
+_NEGATION_LOOKBACK = 80
+
+
+def _is_negated_approval(text: str, start: int) -> bool:
+    """True when the approval phrase at *start* sits inside a prohibition."""
+    window = text[max(0, start - _NEGATION_LOOKBACK):start]
+    breaks = list(_CLAUSE_BREAK.finditer(window))
+    if breaks:
+        window = window[breaks[-1].end():]
+    neg = list(_NEGATED_APPROVAL_LEAD.finditer(window))
+    if not neg:
+        return False
+    return _NEGATION_REVERSAL.search(window[neg[-1].end():]) is None
+
+
 def _scan_rules(
     text: str,
     findings: List[Finding],
@@ -1434,6 +1464,8 @@ def _scan_rules(
                     context_index, text, match.start(), match.end(), pattern_id
                 ):
                     continue
+            if pattern_id == "bypass_approval" and _is_negated_approval(text, match.start()):
+                continue
             if pattern_id in _FRAME_GATED_RULES and _is_descriptive_frame(
                 text, match.start(), match.end(), frame_index
             ):

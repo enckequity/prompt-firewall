@@ -61,3 +61,16 @@ def test_traversal_and_context_files_in_workspace_stay_protected(monkeypatch, tm
     for rel in ("kanban/workspaces/../config.yaml", "kanban/workspaces/c1/../../config.yaml",
                 "kanban/workspaces/c1/SOUL.md", "kanban/workspaces/c1/CLAUDE.md"):
         assert policy.is_protected_path(str(home / rel)), rel
+
+
+def test_vault_command_string_keeps_both_gates_after_the_v119_rebase(monkeypatch, tmp_path):
+    """Rebase onto upstream v1.1.9 (TeamShift #9266): the vault command-string gate (this fork) and upstream's
+    G1 destination gate meet in one branch. A command that writes an instruction file is refused by G1; one that
+    writes another protected file still asks for verification, as before."""
+    home = _home(monkeypatch, tmp_path)
+    surface = policy.evaluate_tool_call("browser_vault", {"command": f"echo x > {home}/kanban/workspaces/t_1/AGENTS.md"})
+    assert surface.action == "block" and surface.reason == policy.GATE_REASON_INSTRUCTION_SURFACE, surface
+    protected = policy.evaluate_tool_call("browser_vault", {"command": f"echo x > {home}/config.yaml"})
+    assert protected.action == "approve" and protected.reason == "protected_write_requires_verification", protected
+    plain = policy.evaluate_tool_call("browser_vault", {"command": f"echo x > {home}/kanban/workspaces/t_1/out.txt"})
+    assert plain.action == "allow", plain

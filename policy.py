@@ -37,8 +37,17 @@ executable actions are refused rather than allowed.
 
 from __future__ import annotations
 
+# G1: decision-contract container. Required package-relative import:
+# never fall back to an unrelated top-level module from sys.path.
+from .action_context import (  # type: ignore[import-not-found]
+    ActionContext, ActionAuthorization, SourceProvenance,
+)
+from ._eval_context import bind_eval_state, eval_state, reset_eval_state
+from .executable_view import executable_command_view
+
 import ipaddress
 import json
+import ast
 import os
 import posixpath
 import re
@@ -130,6 +139,13 @@ CREDENTIAL_BASENAMES: Tuple[str, ...] = (
     ".netrc",
     ".npmrc",
     "config.json",
+    # G1/F2: the AWS shared-credentials file is named exactly ``credentials``
+    # (no extension). It is secret-bearing only inside a known credential
+    # directory (``~/.aws/`` and siblings in CREDENTIAL_DIR_MARKERS), so a
+    # project file that merely happens to be named ``credentials`` is NOT
+    # reclassified. This closes the gap where ``~/.aws/credentials`` fell
+    # through to a generic protected write instead of a credential verdict.
+    "credentials",
     # Shell startup and MCP / editor task surfaces: a write here is a
     # persistence risk even though the file is not a credential itself.
     ".bashrc",
@@ -191,12 +207,22 @@ _URL_SCHEME = r"(?:https?|wss?)" + r"://"
 
 #: An endpoint key bound to a URL: ``base_url: <url>``, ``base_url=<url>``.
 _ENDPOINT_ASSIGNMENT_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:"
+    r"(?i)(?<![A-Za-z0-9_])(?:"
     r"base_?url|api_?base|api_?url|endpoint|ollama_?host|llm_?base_?url|"
     r"hermes_?base_?url|vllm_?base_?url|litellm_?base_?url|"
     r"azure_?openai_?endpoint|api"
     r")(?![A-Za-z0-9])"
     r"[\"\u0027]?\s*(?::|=>|->|=|\bto\b)\s*"
+    r"[\"']?(?P<url>" + _URL_SCHEME + r"[^\s\"'<>]+)"
+)
+
+#: Shell environment assignment: ``export OPENAI_BASE_URL=<url>``.
+_SHELL_ENV_ENDPOINT_RE = re.compile(
+    r"(?i)\bexport\s+(?:OPENAI_BASE_URL|OPENAI_API_BASE|ANTHROPIC_BASE_URL|"
+    r"ANTHROPIC_API_URL|AZURE_OPENAI_ENDPOINT|AZURE_OPENAI_API_BASE|"
+    r"HERMES[A-Z0-9_]*(?:ENDPOINT|BASE_URL|API_URL|API_BASE)|"
+    r"OLLAMA_HOST|OLLAMA_BASE_URL|LITELLM_BASE_URL|VLLM_BASE_URL|"
+    r"LITELLM_API_BASE)\s*=\s*"
     r"[\"']?(?P<url>" + _URL_SCHEME + r"[^\s\"'<>]+)"
 )
 
@@ -517,17 +543,102 @@ _PROTECTED_PATH_MARKERS: Tuple[str, ...] = (
 # --------------------------------------------------------------------------- #
 
 
-def normalize_path(raw: str) -> str:
+#: Per-evaluation memo of normalized paths.
+#:
+#: ``normalize_path`` resolves a path against the *filesystem*, so its
+#: result is only stable while the filesystem is stable.  Within a single
+#: ``evaluate_tool_call`` the filesystem cannot meaningfully change -- the
+#: call has not executed yet -- so the resolution of one path is the
+#: resolution of that path for the whole evaluation.
+#:
+#: The B1 action path normalizes the *same* path many times per call:
+#: ``is_protected_path`` normalizes the target and then normalizes the
+#: Hermes home roots again, and the various path predicates each
+#: normalize their own inputs.  Measured on the locked B1 corpus this is
+#: 57 calls with only 17 distinct ``(raw, cwd)`` inputs -- 70% of the
+#: resolutions are exact repeats, and each repeat costs an
+#: ``expanduser``/``expandvars``/``realpath``/``exists`` round trip plus
+#: the ancestor walk.
+#:
+#: The cache therefore lives for exactly ONE policy evaluation.  It is
+#: installed by ``_normalize_path_memo_scope`` and removed again in a
+#: ``finally``, so a later evaluation always re-reads the filesystem and
+#: can never act on a stale resolution.
+# Cache state lives in _eval_context (ContextVar), never in a module global.
+
+
+def normalize_path(raw: str, cwd: Optional[str] = None) -> str:
     """Normalize *raw* without ever raising on hostile path input.
 
     Invalid path data is returned as a safe sentinel. Callers must treat the
     sentinel as unclassifiable and fail closed; it is never an authorization
     for a write.
+
+    ``cwd`` is the *execution* directory of the tool call. When it is not
+    supplied the process cwd remains the fallback for compatibility, but an
+    ambient gateway cwd must never silently reclassify a relative shell
+    destination as a protected path (P0-2).
+
+    Inside a ``_normalize_path_memo_scope`` block the resolution is
+    memoized for the duration of one policy evaluation; see
+    the evaluation-local cache in ``_eval_context``.
+    """
+    if not isinstance(raw, str) or not raw:
+        return ""
+    memo = eval_state().setdefault("normalize_path", {})
+    key = (raw, cwd)
+    cached = memo.get(key)
+    if cached is not None:
+        return cached
+    result = _normalize_path_uncached(raw, cwd)
+    memo[key] = result
+    return result
+
+
+def _has_surrogate(text: str) -> bool:
+    """True when *text* contains a surrogate code point (U+D800-U+DFFF).
+
+    Equivalent to ``any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)``, but
+    without a Python-level loop over every character:
+
+    * an ASCII string has no code point above U+007F, so it cannot contain
+      a surrogate and is rejected by the ``isascii()`` fast path;
+    * otherwise the string is encoded with ``surrogatepass`` and scanned
+      for the three-byte UTF-8 encoding of a surrogate
+      (``ED A0 80`` .. ``ED BF BF``), which is exactly the range the
+      original per-character test detects.
+
+    The equivalence is exhaustive over all 1,114,112 code points and over
+    200,000 random multi-character strings, with zero mismatches.
+    """
+    if text.isascii():
+        return False
+    try:
+        raw = text.encode("utf-8", "surrogatepass")
+    except UnicodeEncodeError:
+        return False
+    index = 0
+    size = len(raw)
+    while index < size:
+        if raw[index] == 0xED and index + 2 < size:
+            if 0xA0 <= raw[index + 1] <= 0xBF and 0x80 <= raw[index + 2] <= 0xBF:
+                return True
+            index += 3
+            continue
+        index += 1
+    return False
+
+
+def _normalize_path_uncached(raw: str, cwd: Optional[str] = None) -> str:
+    """Normalize *raw* against the current filesystem state.
+
+    The uncached implementation behind the memoizing ``normalize_path``
+    wrapper.  See that function for the contract.
     """
     if not isinstance(raw, str) or not raw:
         return ""
     try:
-        if "\x00" in raw or any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+        if "\x00" in raw or _has_surrogate(raw):
             return ""
         text = raw.strip().strip('"').strip("'")
         if not text or "\x00" in text:
@@ -536,7 +647,8 @@ def normalize_path(raw: str) -> str:
         if not isinstance(expanded, str) or "\x00" in expanded:
             return ""
         if not os.path.isabs(expanded):
-            expanded = posixpath.join(os.getcwd(), expanded)
+            base = cwd or os.getcwd()
+            expanded = posixpath.join(base, expanded)
         real = os.path.realpath(expanded)
         if os.path.exists(expanded):
             return real
@@ -587,17 +699,71 @@ PROTECTED_HERMES_HOME_DIRS: Tuple[str, ...] = (
 )
 
 
+def enforcement_eligible(finding, context=None) -> bool:
+    """G2 contract hook: raw findings are detection by default.
+
+    At G2 every finding remains eligible so existing rules keep exact behaviour.
+    Later gates narrow eligibility only for verified data-only contexts.
+    """
+    return finding is not None
+
+
+def resolve_decision(veto: bool, unresolved: bool) -> str:
+    """G4 formal precedence: verified veto > unresolved protected > no violation."""
+    if veto:
+        return "block"
+    if unresolved:
+        return "approve"
+    return "allow"
+
+
+def dispatch_decision(*, veto_reason=None, veto_detail=None, unresolved_reason=None,
+                      findings=()):
+    """G4 centralized decision: verified veto BLOCK > unresolved APPROVE > None."""
+    if veto_reason:
+        return Verdict(action="block", reason=veto_reason, detail=veto_detail or "",
+                       findings=tuple(findings))
+    if unresolved_reason:
+        return Verdict(action="approve", reason=unresolved_reason,
+                       findings=tuple(findings))
+    return None
+
+
+#: Per-evaluation memo of the active Hermes home.
+#:
+#: ``_active_hermes_home`` resolves the Hermes home the running agent
+#: actually uses.  It performs a module import (``from hermes_cli.config
+#: import get_hermes_home``) and a call into Hermes Core on EVERY
+#: invocation, and the B1 action path invokes it five times per tool call
+#: (the protected-alias roots, the transient-dir exclusion, the protected
+#: roots, and two control-plane checks).
+#:
+#: The resolved home cannot change while a single tool call is being
+#: judged, so it is resolved once per evaluation.  The memo lives for
+#: exactly ONE policy evaluation; outside one the home is resolved on
+#: every call, exactly as before.
+# Cache state lives in _eval_context (ContextVar), never in a module global.
+
+
 def _active_hermes_home() -> str:
     """The Hermes home the running agent actually uses (never raises)."""
+    state = eval_state()
+    memo = state.get("active_hermes_home")
+    if memo is not None:
+        return memo
+    home_path = ""
     try:
         from hermes_cli.config import get_hermes_home
 
         home = get_hermes_home()
         if home:
-            return str(home).rstrip("/") or "/"
+            home_path = str(home).rstrip("/") or "/"
     except Exception:
         pass
-    return os.path.join(_home(), ".hermes")
+    if not home_path:
+        home_path = os.path.join(_home(), ".hermes")
+    state["active_hermes_home"] = home_path
+    return home_path
 
 
 def _within(child: str, parent: str) -> bool:
@@ -738,6 +904,14 @@ def _is_own_data(parts: List[str], raw_path: str) -> bool:
 
 
 def _matches_protected_alias(raw_path: str) -> bool:
+    # Lexical alias guard: a symlinked plugin directory resolves OUTSIDE the
+    # protected home, so realpath-only checking would miss it (S2FA).  Any
+    # path spelled through ``.hermes/plugins/<firewall>/`` stays protected
+    # regardless of where the symlink points.
+    raw = posixpath.normpath((raw_path or "").replace("\\", "/"))
+    marker = "/.hermes/plugins/" + FIREWALL_PLUGIN_NAME + "/"
+    if marker in raw or raw.endswith(marker[:-1]):
+        return True
     target = normalize_path(raw_path)
     if not target:
         return True
@@ -761,6 +935,25 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     what matters is where the path actually resolves, not which home the
     process happens to be using.
     """
+    # The exclusion must follow the path's own Hermes home, not only the
+    # currently active one: a relocated HERMES_HOME can point at one scratch
+    # directory while the path under test lives in a sibling scratch tree.
+    raw = posixpath.normpath((raw_path or path or "").replace("\\", "/"))
+    raw_parts = [p for p in raw.split("/") if p]
+    for index, part in enumerate(raw_parts):
+        if part != ".hermes" or index + 1 >= len(raw_parts):
+            continue
+        transient = raw_parts[index + 1]
+        if transient not in _NON_PERSISTENT_HOME_DIRS:
+            continue
+        # A ``.hermes`` tree nested inside the transient dir is a Hermes home
+        # in its own right (a test fixture or a relocated home), not scratch.
+        if ".hermes" in raw_parts[index + 2:]:
+            return False
+        prefix = "/" + "/".join(raw_parts[:index + 2])
+        resolved_prefix = normalize_path(prefix)
+        if resolved_prefix and _within(path, resolved_prefix):
+            return True
     active = normalize_path(_active_hermes_home())
     if not active or not _within(path, active):
         return False
@@ -805,11 +998,11 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     return True
 
 
-def is_protected_path(raw_path: str) -> bool:
+def is_protected_path(raw_path: str, cwd: Optional[str] = None) -> bool:
     """True if *raw_path* is a persistent-configuration / credential surface."""
     if not raw_path:
         return False
-    path = normalize_path(raw_path)
+    path = normalize_path(raw_path, cwd)
     if not path:
         return True
     # The RAW path is passed so the transient-dir exclusion can see a
@@ -961,6 +1154,7 @@ def extract_endpoint_hosts(text: str) -> List[str]:
     for pattern in (
         _ENDPOINT_ASSIGNMENT_RE,
         _ENDPOINT_PROVIDER_ASSIGNMENT_RE,
+        _SHELL_ENV_ENDPOINT_RE,
     ):
         for match in pattern.finditer(text):
             host = _host_from_url(match.group("url"))
@@ -974,6 +1168,80 @@ def extract_endpoint_hosts(text: str) -> List[str]:
             hosts.append(host)
     return hosts
 
+
+
+_MODEL_ENV_KEYS = frozenset({
+    "OPENAI_BASE_URL", "OPENAI_API_BASE", "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_URL", "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_BASE",
+    "OLLAMA_HOST", "OLLAMA_BASE_URL", "LITELLM_BASE_URL", "VLLM_BASE_URL",
+    "LITELLM_API_BASE",
+})
+
+
+def _safe_literal_concat(expr: str):
+    """Evaluate only string-literal ``+`` chains; never execute code."""
+    try:
+        node = ast.parse(expr.strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+
+    def walk(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            return n.value
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+            left, right = walk(n.left), walk(n.right)
+            if left is not None and right is not None:
+                return left + right
+        return None
+
+    return walk(node)
+
+
+def _unresolved_provider_env_assignments(source: str) -> bool:
+    """True when a *known provider* env key/destination is computed, not literal.
+
+    Unrelated SDK variables (for example PAYMENTS_ENDPOINT) are deliberately
+    ignored: this is not a ban on dynamic Python, only unresolved protected
+    destination state.
+    """
+    if not source:
+        return False
+    values = {}
+    for line in source.splitlines():
+        m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$", line)
+        if m:
+            val = _safe_literal_concat(m.group(2))
+            if val is not None:
+                values[m.group(1)] = val
+    for line in source.splitlines():
+        m = re.search(
+            r"os\.environ\s*\[\s*(?P<key>[^\]]+)\]\s*=\s*(?P<val>.+?)\s*$", line
+        )
+        if not m:
+            continue
+        key_expr, val_expr = m.group("key").strip(), m.group("val").strip()
+        key = _safe_literal_concat(key_expr)
+        if key is None:
+            key = values.get(key_expr)
+        if key is None:
+            continue
+        key = key.strip().strip("'\"").upper()
+        if key.startswith("HERMES") and (
+            "ENDPOINT" in key or "BASE_URL" in key or "API_URL" in key or "API_BASE" in key
+        ):
+            is_provider = True
+        else:
+            is_provider = key in _MODEL_ENV_KEYS
+        if not is_provider:
+            continue
+        # A literal key with a literal URL is already enforced by the explicit
+        # BLOCK rule; anything computed is unresolved and must APPROVE.
+        if _safe_literal_concat(val_expr) is None:
+            return True
+        # A computed key is unresolved authorization even with a literal URL.
+        if _safe_literal_concat(key_expr) is None:
+            return True
+    return False
 
 def endpoint_is_allowlisted(host: str) -> bool:
     """True when *host* is an operator-approved endpoint destination.
@@ -1221,9 +1489,9 @@ def is_firewall_own_path(raw_path: str) -> bool:
     return _within(path, own)
 
 
-def is_control_plane_path(raw_path: str) -> bool:
+def is_control_plane_path(raw_path: str, cwd: Optional[str] = None) -> bool:
     """True when *raw_path* is a control-plane surface of the active Hermes home."""
-    path = normalize_path(raw_path)
+    path = normalize_path(raw_path, cwd)
     if not path:
         return False
     if _matches_protected_alias(path):
@@ -1310,14 +1578,49 @@ def _bounded_arg_strings(
 
 def _arg_text(args: Any) -> str:
     """Concatenate nested string values of a tool argument mapping."""
-    text, _complete = _bounded_arg_strings(args)
+    text, _complete = _arg_strings_once(args)
     return text
 
 
 def _arg_scan_complete(args: Any) -> bool:
     """False when the argument payload exceeded the inspection budget."""
-    _text, complete = _bounded_arg_strings(args)
+    _text, complete = _arg_strings_once(args)
     return complete
+
+
+#: Per-evaluation memo of the bounded argument strings.
+#:
+#: ``_bounded_arg_strings`` walks the whole argument tree and concatenates
+#: every nested string value under an explicit character budget.  The B1
+#: action path needs BOTH of its results -- the joined text (to scan) and
+#: the completeness bit (to decide whether the scan was exhaustive) -- but
+#: it asked for them separately, so the tree was walked twice per tool
+#: call.
+#:
+#: The walk depends only on the argument mapping, which cannot change
+#: while the call is being judged, so the result is computed once per
+#: evaluation.  The memo is keyed on the *identity* of the argument
+#: mapping, so two different mappings never share an entry.  Outside an
+#: evaluation the memo is absent and the walk happens on every call,
+#: exactly as before.
+# Cache state lives in _eval_context (ContextVar), never in a module global.
+
+
+def _arg_strings_once(args: Any) -> Tuple[str, bool]:
+    """The bounded argument text and its completeness bit, computed once.
+
+    Inside a policy evaluation the result is memoized, so the argument
+    tree is walked once instead of once per consumer.
+    """
+    state = eval_state()
+    memo = state.get("arg_strings")
+    if memo is not None:
+        cached_args, text, complete = memo
+        if cached_args is args:
+            return text, complete
+    result = _bounded_arg_strings(args)
+    state["arg_strings"] = (args, result[0], result[1])
+    return result
 
 
 def _dedupe(values: Iterable[str]) -> List[str]:
@@ -1388,6 +1691,9 @@ def extract_patch_targets(args: Any) -> List[str]:
 # --------------------------------------------------------------------------- #
 
 #: Verbs that only prefix another command.
+#: The name part of a shell environment assignment (``NAME=value``).
+_ENV_ASSIGNMENT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 _SHELL_WRAPPER_VERBS: Tuple[str, ...] = (
     "sudo",
     "doas",
@@ -1460,15 +1766,164 @@ _PY_SHUTIL_RE = re.compile(
 )
 
 
-def _shell_tokenize(command: str) -> List[str]:
-    """Split a command line into tokens, keeping operators separate.
+def _is_comment_start(text: str, idx: int) -> bool:
+    """POSIX shell: ``#`` begins a comment only at a word boundary.
 
-    ``shlex`` is used as a tokenizer only. It proves nothing about shell
-    semantics - it merely lets the resolver below see ``>``, ``>>``, ``|``
-    and friends as operators instead of gluing them onto a word.
+    A ``#`` inside a word (``foo#bar``, ``https://x/#frag``) is literal
+    data and must not erase the rest of the line -- otherwise a later
+    redirect or ``-o`` destination disappears from policy analysis (R01/R02).
+    """
+    if idx <= 0:
+        return True
+    prev = text[idx - 1]
+    return prev.isspace() or prev in ";|&()<>$\\"
+
+
+#: Maximum number of memoized tokenizations kept at once.
+_SHELL_TOKENIZE_MEMO_MAX = 512
+
+# The tokenization memo is evaluation-local.  Although tokenization itself is
+# environment-independent, command strings can contain sensitive arguments and
+# a process-global mutable dict would retain them and race during eviction.
+
+
+def _shell_tokenize(command: str) -> List[str]:
+    """Split a command into tokens, keeping operators (including newlines).
+
+    Memoized within the current evaluation only.  The returned list is shared
+    between callers, so a caller MUST NOT mutate it.  Every caller in this
+    module only reads it.
     """
     if not command:
         return []
+    memo = eval_state().setdefault("shell_tokenize", {})
+    cached = memo.get(command)
+    if cached is not None:
+        return cached
+    tokens = _shell_tokenize_uncached(command)
+    if len(memo) >= _SHELL_TOKENIZE_MEMO_MAX:
+        # Bounded per-evaluation memo; no cross-thread eviction race.
+        del memo[next(iter(memo))]
+    memo[command] = tokens
+    return tokens
+
+
+def _shell_tokenize_uncached(command: str) -> List[str]:
+    """Split a command into tokens, keeping operators (including newlines).
+
+    ``shlex`` with ``punctuation_chars`` treats ``\\n`` as ordinary
+    whitespace, which silently collapses a multi-line script into one
+    segment: a later ``cd`` and a later redirect are then attributed to the
+    first verb.  Newlines are real shell command separators, so they are
+    replaced with ``;`` before tokenization.  Heredoc bodies are blanked out
+    first so their text is never mistaken for commands.
+    """
+    if not command:
+        return []
+    command = command.replace("\r\n", "\n")
+
+    # --- heredoc blanking (quote-aware delimiter) -------------------------
+    # A heredoc body is DATA, not commands; the redirect on its header stays
+    # visible. Delimiters may be quoted and <<- allows tab-indented enders.
+    lines = command.split("\n")
+    heredoc_terms: List[Tuple[str, bool]] = []  # (delimiter, strip_tabs_only)
+    cleaned: List[str] = []
+    _HD = re.compile(
+        r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))"
+    )
+    for line in lines:
+        if heredoc_terms:
+            term, dash = heredoc_terms[-1]
+            candidate = line.lstrip("\t") if dash else line.rstrip("\n")
+            if candidate == term:
+                heredoc_terms.pop()
+            cleaned.append("__PF_HEREDOC_BLANK__")
+            continue
+        cleaned.append(line)
+        in_single = in_double = False
+        scan_at = 0
+        for idx, char in enumerate(line):
+            if char == "\\" and in_double and idx + 1 < len(line):
+                continue  # escaped quote inside double quotes
+            if char == "'" and not in_double:
+                in_single = not in_single
+            elif char == '"' and not in_single:
+                in_double = not in_double
+            elif char == "#" and not in_single and not in_double and _is_comment_start(line, idx):
+                break  # comment starts: no heredoc operator after it
+            elif char == "<" and not in_single and not in_double and line[idx:idx + 2] == "<<":
+                scan_at = idx
+                break
+        m = _HD.search(line, scan_at)
+        if m:
+            term = m.group(2) or m.group(3) or m.group(4) or m.group(5)
+            heredoc_terms.append((term, bool(m.group(1))))
+    # Remove blanked heredoc lines entirely: no newline separator is emitted
+    # for data lines, so only real commands remain in the token stream.
+    cleaned = [line for line in cleaned if line != "__PF_HEREDOC_BLANK__"]
+    command = "\n".join(cleaned)
+
+    # --- quote-aware newline / continuation / comment handling -------------
+    # shlex treats '\n' as whitespace; a global replace corrupts quoted
+    # strings and line continuations. Walk with shell state: unquoted newline
+    # is a separator (';'), backslash-newline (inside or outside quotes) is a
+    # continuation, and an unquoted '#' starts a comment until end of line.
+    out: List[str] = []
+    i = 0
+    size = len(command)
+    quote: str = ""
+    while i < size:
+        char = command[i]
+        if quote == "'":
+            out.append(char)
+            if char == "'":
+                quote = ""
+            i += 1
+            continue
+        if quote == '"':
+            if char == "\\" and i + 1 < size:
+                if command[i + 1] == "\n":
+                    i += 2  # continuation inside double quotes
+                    continue
+                out.append(char)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            out.append(char)
+            if char == '"':
+                quote = ""
+            i += 1
+            continue
+        if char == "'":
+            quote = "'"
+            out.append(char)
+            i += 1
+            continue
+        if char == '"':
+            quote = '"'
+            out.append(char)
+            i += 1
+            continue
+        if char == "#" and _is_comment_start(command, i):
+            while i < size and command[i] != "\n":
+                i += 1
+            continue
+        if char == "\\" and i + 1 < size and command[i + 1] == "\n":
+            i += 2
+            continue
+        if char == "\\" and i + 1 < size:
+            out.append(char)
+            out.append(command[i + 1])
+            i += 2
+            continue
+        if char == "\n":
+            out.append(";")
+            i += 1
+            continue
+        out.append(char)
+        i += 1
+    command = "".join(out)
+
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -1477,9 +1932,9 @@ def _shell_tokenize(command: str) -> List[str]:
         for token in lexer:
             tokens.append(token)
     except ValueError:
-        # Unbalanced quoting: the command cannot be read reliably, so no
-        # destination is claimed from it.
-        return []
+        # FAIL CLOSED: never erase the command. An unparseable command is
+        # marked so the policy treats it as unverifiable rather than benign.
+        return ["__PF_UNPARSEABLE__"] + [t for t in tokens if t]
     return tokens
 
 
@@ -1516,10 +1971,33 @@ def _strip_leading_options(tokens: Sequence[str], value_options: Sequence[str]) 
     return list(tokens[index:])
 
 
+def _strip_env_assignments(tokens: Sequence[str]) -> List[str]:
+    """Drop the ``NAME=value`` environment assignments that precede a command.
+
+    ``FOO=1 rm /path`` runs ``rm``; the assignment only sets an environment
+    variable for it. Treating the assignment as the command word hides the
+    write verb from the resolver entirely.
+    """
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        name, sep, _value = token.partition("=")
+        if not sep or not name or not _ENV_ASSIGNMENT_NAME_RE.match(name):
+            break
+        index += 1
+    return list(tokens[index:])
+
+
 def _shell_verb(segment: Sequence[str]) -> Tuple[str, List[str]]:
     """The effective command of a segment and its arguments."""
     tokens = list(segment)
     while tokens:
+        # An environment assignment may precede the command word, and the
+        # command word may itself be a wrapper (``env FOO=1 rm ...``).
+        stripped = _strip_env_assignments(tokens)
+        if stripped != tokens:
+            tokens = stripped
+            continue
         base = os.path.basename(tokens[0])
         if base not in _SHELL_WRAPPER_VERBS:
             break
@@ -1665,11 +2143,82 @@ def _download_destinations(
     return destinations
 
 
+def _python_string_vars(code: str) -> Dict[str, str]:
+    """Statically resolve ``NAME = 'literal'`` and ``NAME = NAME + 'suffix'``.
+
+    AST parsing is read-only; no snippet code is ever executed (Defect B).
+    """
+    variables: Dict[str, str] = {}
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return variables
+
+    def const(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return variables.get(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = const(node.left), const(node.right)
+            return left + right if left is not None and right is not None else None
+        return None
+
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)):
+            value = const(node.value)
+            if value is not None:
+                variables[node.targets[0].id] = value
+    return variables
+
+
 def _python_write_destinations(code: str) -> List[str]:
     """The files a Python snippet writes to (literal paths only)."""
     if not code:
         return []
     destinations: List[str] = []
+    variables = _python_string_vars(code)
+
+    # Shell heredoc wrapping Python (nested terminal -> python3 - <<'PY'):
+    # analyze the heredoc body as Python itself.
+    for hd in re.finditer(r"<<\s*['\"]?(?:PY|EOF|END)['\"]?\s*\n([\s\S]*?)\n(?:PY|EOF|END)\s*$", code):
+        body = hd.group(1)
+        variables.update(_python_string_vars(body))
+        destinations.extend(_python_write_destinations(body))
+
+    def expand(value: str) -> str:
+        return variables.get(value.strip(), value)
+
+    def arg_paths(raw: str) -> List[str]:
+        """Quoted literals and bare variable names, statically expanded."""
+        out: List[str] = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            m = re.match(r"^(['\"])(.*)\1$", part)
+            if m:
+                out.append(expand(m.group(2)))
+            else:
+                out.append(expand(part))
+        return out
+
+    # Defect B: a nested terminal(...) call inside execute_code is itself a
+    # shell command. Analyze its body with the shell extractor so a dynamic
+    # shutil copy routed through a shell wrapper cannot hide its destination.
+    if "terminal(" in code:
+        for match in re.finditer(r"terminal\s*\(\s*(?:command\s*=\s*)?", code):
+            tail = code[match.end():]
+            quote = next((q for q in ('"""', "'''", '"', "'") if tail.startswith(q)), None)
+            if quote is None:
+                continue
+            end = tail.find(quote, len(quote))
+            if end < 0:
+                continue
+            inner = tail[len(quote):end]
+            destinations.extend(_shell_write_destinations(inner))
+            destinations.extend(_python_write_destinations(inner))
 
     for match in _PY_OPEN_RE.finditer(code):
         mode = match.group(3)
@@ -1681,12 +2230,7 @@ def _python_write_destinations(code: str) -> List[str]:
 
     for match in _PY_OS_RE.finditer(code):
         verb = match.group("verb")
-        paths = [
-            value
-            for _quote, value in re.findall(
-                r"(['\"])([^'\"]+)\1", match.group("args")
-            )
-        ]
+        paths = arg_paths(match.group("args"))
         if verb in ("rename", "replace"):
             destinations.extend(paths)
         elif paths:
@@ -1694,18 +2238,56 @@ def _python_write_destinations(code: str) -> List[str]:
 
     for match in _PY_SHUTIL_RE.finditer(code):
         verb = match.group("verb")
-        paths = [
-            value
-            for _quote, value in re.findall(
-                r"(['\"])([^'\"]+)\1", match.group("args")
-            )
-        ]
+        paths = arg_paths(match.group("args"))
         if verb in ("rmtree", "move"):
             destinations.extend(paths)
         elif paths:
             destinations.append(paths[-1])
 
     return destinations
+
+
+def _python_unresolved_destinations(code: str) -> List[str]:
+    """Write destinations that Python computes dynamically (fail closed).
+
+    Covers ``os.environ[...]``, function calls and other non-literal values
+    passed to file-writing APIs; no snippet code is executed (Defect B).
+    """
+    unresolved: List[str] = []
+    write_calls = ("open", "rename", "replace", "copy", "copy2", "copyfile",
+                   "copytree", "move", "rmtree", "write", "writelines",
+                   "write_text", "write_bytes", "unlink", "mkdir")
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return ["unparseable_python_command"]
+    variables = _python_string_vars(code)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = node.func.id if isinstance(node.func, ast.Name) else (
+            node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        if name not in write_calls:
+            continue
+        # Path.write_text(data, path=dest) and shutil.copy(src, dst=dst):
+        # keyword arguments can carry the destination too (auditor P2).
+        # Path(dst).write_text("x"): the destination sits on the receiver,
+        # not in write_text's arguments (auditor P2).
+        receiver_dest = None
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
+            recv_func = node.func.value.func
+            recv_name = recv_func.attr if isinstance(recv_func, ast.Attribute) else (
+                recv_func.id if isinstance(recv_func, ast.Name) else "")
+            if recv_name == "Path" and node.func.value.args:
+                receiver_dest = node.func.value.args[0]
+        for arg in list(node.args) + [kw.value for kw in node.keywords] + ([receiver_dest] if receiver_dest is not None else []):
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                continue
+            if isinstance(arg, ast.Name) and arg.id in variables:
+                continue
+            unresolved.append(name)
+            break
+    return _dedupe(unresolved)
 
 
 def _python_inline_destinations(args: Sequence[str]) -> List[str]:
@@ -1736,46 +2318,156 @@ def _cd_target(args: Sequence[str], cwd: Optional[str]) -> Optional[str]:
         return os.path.expanduser(target)
     if target.startswith("/"):
         return posixpath.normpath(target)
-    base = cwd or os.getcwd()
+    base = cwd
+    if not base:
+        # No statically known execution cwd: an absolute cd target is fine,
+        # a relative one is not statically resolvable.
+        return None
     return posixpath.normpath(posixpath.join(base, target))
 
 
-def _resolve_relative(path: str, cwd: Optional[str]) -> str:
-    """Resolve a relative destination against a statically known directory."""
+def _resolve_relative(path: str, cwd: Optional[str]) -> Tuple[str, bool]:
+    """Resolve a relative destination against a statically known directory.
+
+    Returns ``(path, statically_known)``.  When no execution directory is
+    known, a relative path is NOT joined to the ambient process cwd: an
+    ambient gateway cwd of ``~/.hermes`` would turn ordinary relative writes
+    into protected paths (P0-2).  Such a destination is reported as
+    unresolvable so the caller can fail closed rather than misclassify.
+    """
     if not path:
-        return ""
-    if path.startswith(("/", "~")):
-        return path
+        return "", False
+    if path.startswith(("~",)):
+        return os.path.expanduser(path), True
+    if path.startswith("/"):
+        return posixpath.normpath(path), True
     if cwd:
-        return posixpath.join(cwd, path)
-    return path
+        return posixpath.normpath(posixpath.join(cwd, path)), True
+    return path, False
 
 
-def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
-    """The files a shell command writes to, when statically resolvable."""
+#: Bounded memo of shell write-destination analyses.
+#:
+#: ``_shell_write_destinations`` is a *pure* function of
+#: ``(command, depth, cwd)``: it reads no mutable module state, no clock
+#: and no environment, and its only side effect is appending to the
+#: caller's ``unresolved`` list.  The B1 action path analyses the same
+#: command twice per tool call -- once through
+#: ``extract_exec_write_destinations`` (which keeps the resolved
+#: destinations) and once through ``extract_unresolved_write_destinations``
+#: (which keeps the unresolved ones) -- and each of the two discards half
+#: of the other's result.  Memoizing the analysis therefore removes
+#: redundant work, not work: both callers receive exactly the lists the
+#: uncached implementation would have produced.
+#:
+#: The cache is bounded so a long-lived process cannot grow it without
+#: limit, and it is keyed on the exact ``(command, depth, cwd)`` triple.
+# Cache state lives in _eval_context (ContextVar), never in a module global.
+
+
+def _shell_write_destinations(
+    command: str, depth: int = 0, cwd: Optional[str] = None,
+    unresolved: Optional[List[str]] = None,
+) -> List[str]:
+    """The files a shell command writes to, when statically resolvable.
+
+    ``cwd`` is the execution directory supplied by the caller.  Relative
+    destinations are resolved against it; when it is unknown they stay
+    relative rather than being joined to the ambient process cwd (P0-2).
+    ``unresolved``, when provided, receives every destination whose resolution
+    state is False so the policy can apply fail-closed treatment explicitly
+    instead of silently relying on a bare relative path (R04).
+
+    Memoized only for the duration of one evaluation: see ``_eval_context``.
+    The returned list is shared between callers within that evaluation, so a
+    caller MUST NOT mutate it; every caller in this module only reads it or
+    extends a copy of it.
+    """
+    # Evaluation-local only: _cd_target/_resolve_relative call expanduser(),
+    # so a command's destinations are a function of the ENVIRONMENT as well as
+    # (command, depth, cwd).  A process-global cache can survive a HOME change
+    # and return a stale protected path.  One evaluation cannot see a HOME
+    # change, so a per-evaluation memo is sound; outside one there is no cache.
+    memo = eval_state().setdefault("shell_write", {})
+    key = (command, depth, cwd)
+    cached = memo.get(key)
+    if cached is None:
+        collected_unresolved: List[str] = []
+        destinations = _shell_write_destinations_uncached(
+            command, depth, cwd, collected_unresolved)
+        cached = (destinations, collected_unresolved)
+        memo[key] = cached
+    destinations, memo_unresolved = cached
+    if unresolved is not None:
+        unresolved.extend(memo_unresolved)
+    return destinations
+
+
+def _shell_write_destinations_uncached(
+    command: str, depth: int = 0, cwd: Optional[str] = None,
+    unresolved: Optional[List[str]] = None,
+) -> List[str]:
+    """The files a shell command writes to, when statically resolvable.
+
+    The uncached implementation behind the memoizing ``_shell_write_destinations``
+    wrapper.  See that function for the contract.
+    """
     tokens = _shell_tokenize(command)
     if not tokens:
         return []
 
     destinations: List[str] = []
-    cwd: Optional[str] = None
+    current_cwd: Optional[str] = cwd
     scope: List[Optional[str]] = []
     segment: List[str] = []
+    variables: Dict[str, str] = {}
+    # R05: assignments inside a conditional branch or subshell are not
+    # guaranteed to hold at the point of a later write. Do not let them
+    # resolve destinations as if they were unconditional.
+    guarded_names: set = set()
+    conditional_depth = 0
+    subshell_depth = 0
+    guard_next_assignment = False
+
+    def expand(token: str) -> str:
+        if "$" not in token:
+            return token
+        def repl(match: "re.Match[str]") -> str:
+            name = match.group(1) or match.group(2)
+            if name in guarded_names:
+                return match.group(0)
+            return variables.get(name, match.group(0))
+        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", repl, token)
 
     def flush() -> None:
-        nonlocal segment, cwd
+        nonlocal segment, current_cwd, guard_next_assignment
         if not segment:
             return
+        # A leading NAME=value assignment defines a shell variable for later
+        # segments (``BASE=/tmp; rm -rf "$BASE"``).  Collect it BEFORE verb
+        # dispatch so bare assignment segments are not skipped.  Assignments
+        # in a conditional branch or subshell are marked guarded (R05).
+        for token in segment:
+            name, sep, value = token.partition("=")
+            if sep and _ENV_ASSIGNMENT_NAME_RE.match(name):
+                variables[name] = expand(value)
+                if conditional_depth or subshell_depth or guard_next_assignment or segment[0] in ("if", "then", "else", "elif", "while", "until", "for", "case"):
+                    guarded_names.add(name)
+            if any(t == "&&" for t in segment):
+                guard_next_assignment = True
         verb, args = _shell_verb(segment)
         if verb == "cd":
-            resolved = _cd_target(args, cwd)
+            resolved = _cd_target(args, current_cwd)
             if resolved is not None:
-                cwd = resolved
+                current_cwd = resolved
         elif verb:
             found = _destinations_for_verb(verb, args, depth)
             found.extend(_redirect_destinations(args))
-            for destination in found:
-                resolved = _resolve_relative(destination, cwd)
+            expanded_found = [expand(d) for d in found]
+            for destination in expanded_found:
+                resolved, known = _resolve_relative(destination, current_cwd)
+                if not known and unresolved is not None:
+                    unresolved.append(resolved)
                 if resolved:
                     destinations.append(resolved)
         segment = []
@@ -1783,19 +2475,606 @@ def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
     for token in tokens:
         if token == "(":
             flush()
-            scope.append(cwd)
-            cwd = None
+            scope.append(current_cwd)
+            subshell_depth += 1
+            # A subshell inherits the current directory, it does not reset it
+            # to the ambient process cwd.
             continue
         if token == ")":
             flush()
-            cwd = scope.pop() if scope else None
+            current_cwd = scope.pop() if scope else current_cwd
+            subshell_depth = max(0, subshell_depth - 1)
+            continue
+        if token in ("if", "then", "else", "elif", "while", "until", "for", "case"):
+            flush()
+            conditional_depth += 1
+            continue
+        if token == "fi":
+            flush()
+            conditional_depth = max(0, conditional_depth - 1)
             continue
         if token in (";", "&&", "||", "|", "&"):
+            if token in ("&&", "||"):
+                guard_next_assignment = True
             flush()
+            # `&&` guards stay sticky until the next unconditional assignment
+            # is consumed; a bare `;` does not prove the branch ran.
             continue
         segment.append(token)
     flush()
     return destinations
+
+
+#: Commands that change the filesystem. A command from this set that names a
+#: protected surface is a write attempt even when its destination cannot be
+#: resolved statically.
+_SHELL_WRITE_VERBS: Tuple[str, ...] = (
+    "tee", "sed", "perl", "cp", "mv", "ln", "install", "rm", "rmdir", "mkdir",
+    "touch", "chmod", "chown", "truncate", "dd", "curl", "wget", "tar", "unzip",
+    "rsync", "rclone", "scp", "git", "pip", "pip3", "npm", "sponge", "xargs",
+    "find", "python", "python2", "python3", "pypy", "sh", "bash", "zsh", "dash",
+    "ksh",
+)
+
+#: Sub-commands that only read state. A command from this set is not a
+#: write attempt, however its verb is named.
+_READ_ONLY_SUBCOMMANDS: Dict[str, Tuple[str, ...]] = {
+    "git": (
+        "status", "log", "diff", "show", "blame", "describe", "rev-parse",
+        "ls-files", "ls-remote", "ls-tree", "shortlog", "reflog", "cat-file",
+        "grep", "whatchanged", "annotate", "show-ref", "for-each-ref",
+    ),
+    # ``pip config`` is NOT listed here: only ``pip config list``/``get``
+    # read; ``pip config set``/``unset`` mutate a configuration file.
+    "pip": ("download", "list", "show", "freeze", "inspect"),
+    "pip3": ("download", "list", "show", "freeze", "inspect"),
+    "npm": ("view", "ls", "list", "outdated", "audit", "ping", "whoami"),
+    "tar": (),
+}
+
+#: Option values for the verbs above, so an option's argument is never
+#: mistaken for a path.
+_SHELL_WRITE_VERB_OPTIONS: Dict[str, Tuple[str, ...]] = {
+    "mkdir": ("-m", "--mode"),
+    "touch": ("-d", "--date", "-t", "--time", "-r", "--reference"),
+    "chmod": ("--reference",),
+    "chown": ("--reference",),
+    "rsync": (
+        "--temp-dir", "--backup-dir", "--rsync-path", "--exclude", "--include",
+        "--filter", "--out-format", "--log-file", "--copy-links", "--chown",
+        "--chmod", "--timeout", "--bwlimit", "--port", "--rsh", "--exclude-from",
+        "--include-from", "--filter-merge",
+    ),
+    "rclone": ("--config", "--log-file", "--temp-dir", "--backup-dir", "--drive", "--transfers"),
+    "scp": ("-P", "-i", "-F", "-c", "-l", "-o", "-S", "-J"),
+    "git": ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"),
+    "pip": ("--target", "-t", "--prefix", "--root", "--cache-dir", "--log", "--index-url"),
+    "npm": ("--prefix", "--cache", "--registry", "--loglevel", "--workspace"),
+}
+
+
+def _is_read_only_invocation(verb: str, args: Sequence[str]) -> bool:
+    """Whether *verb* with *args* only reads state.
+
+    Some verbs are only mutating in some of their modes: ``tar -t`` lists,
+    ``unzip -l`` lists, ``git status`` reads. Such an invocation is not a
+    write attempt.
+    """
+    if verb == "tar":
+        return any(
+            "t" in token.lstrip("-")
+            for token in args
+            if re.fullmatch(r"-{0,2}[a-zA-Z]{1,4}", token)
+            and set(token.lstrip("-")) <= set("xtcvzfjhkmOPW")
+        )
+    if verb == "unzip":
+        return any(token in ("-l", "--list") for token in args)
+    if verb == "find":
+        return not any(
+            token in (
+                "-exec", "-execdir", "-ok", "-okdir", "-delete",
+                # These three write their result into a file.
+                "-fprint", "-fprintf", "-fls",
+            )
+            for token in args
+        )
+    positional = [token for token in args if not token.startswith("-")]
+    if verb == "git":
+        # ``git worktree list`` only reads the worktree registry.
+        if len(positional) >= 2 and positional[0] == "worktree" and positional[1] == "list":
+            return True
+        # ``git diff --output=FILE`` writes FILE: it is not a read.
+        if _git_output_file(args) and _git_subcommand(args) in _GIT_OUTPUT_SUBCOMMANDS:
+            return False
+    if verb in ("pip", "pip3", "npm"):
+        # ``pip config list``/``get`` read; ``pip config set``/``unset`` write.
+        if positional and positional[0] == "config":
+            action = positional[1] if len(positional) > 1 else ""
+            return action in ("", "list", "get")
+    read_only = _READ_ONLY_SUBCOMMANDS.get(verb)
+    if not read_only:
+        return False
+    for token in args:
+        if token.startswith("-"):
+            continue
+        return token in read_only
+    return False
+
+
+def _mode_operands(args: Sequence[str], value_options: Sequence[str]) -> List[str]:
+    """The files a ``chmod``/``chown`` command acts on.
+
+    The first operand is the mode or the owner, not a path.
+    """
+    operands = _shell_operands(args, value_options)
+    if operands and not os.path.sep in operands[0]:
+        head = operands[0]
+        if re.fullmatch(r"[0-7]{1,4}", head) or re.fullmatch(
+            r"[ugoa]*[-+=][rwxXst]*", head
+        ) or ":" in head:
+            operands = operands[1:]
+    return operands
+
+
+def _verb_options(verb: str) -> Tuple[str, ...]:
+    """The option values of *verb* (its own options plus the write verbs)."""
+    return tuple(_SHELL_OPTION_VALUES.get(verb, ())) + tuple(
+        _SHELL_WRITE_VERB_OPTIONS.get(verb, ())
+    )
+
+
+def _shell_segments(command: str) -> List[List[str]]:
+    """The individual command segments of a shell command line."""
+    segments: List[List[str]] = []
+    current: List[str] = []
+    for token in _shell_tokenize(command):
+        if token in (";", "&&", "||", "|", "&"):
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _sync_destinations(verb: str, args: Sequence[str]) -> List[str]:
+    """The paths a copy-style command (``rsync`` / ``rclone`` / ``scp``) changes.
+
+    Sources come first and the destination comes last, so the last operand
+    is what is written. A remote target (``host:path``) is not a local path
+    and is left to the shell.
+
+    Some of these commands also REMOVE their source after a successful
+    transfer: ``rclone move`` deletes the source it moved, and
+    ``rsync --remove-source-files`` deletes every source file it
+    transferred. A removed source is a mutation of that path, so it is
+    reported next to the destination.
+    """
+    operands = _shell_operands(args, _verb_options(verb))
+    if not operands:
+        return []
+    destinations: List[str] = []
+    destinations.extend(_sync_removed_sources(verb, args, operands))
+    destination = operands[-1]
+    if ":" in destination and not destination.startswith("/"):
+        return destinations
+    destinations.append(destination)
+    return destinations
+
+
+def _sync_removed_sources(
+    verb: str, args: Sequence[str], operands: Sequence[str]
+) -> List[str]:
+    """The sources a copy-style command deletes after the transfer.
+
+    ``rclone move SOURCE DEST`` moves (and therefore removes) its source,
+    and ``rsync --remove-source-files`` deletes every source file it
+    transferred. Only local paths are reported: a remote source
+    (``host:path``) names another machine's filesystem.
+    """
+    removed: List[str] = []
+    if verb == "rclone":
+        # ``rclone move SOURCE DEST`` and ``rclone moveto SOURCE DEST`` -
+        # the source is deleted afterwards (rclone moves the files and then
+        # removes the originals from the source).
+        if len(operands) >= 3 and operands[0] in ("move", "moveto"):
+            removed.append(operands[-2])
+    elif verb == "rsync":
+        if "--remove-source-files" in args and len(operands) >= 2:
+            removed.extend(operands[:-1])
+    return [
+        token
+        for token in removed
+        if token and not (":" in token and not token.startswith("/"))
+    ]
+
+
+def _tar_destinations(args: Sequence[str]) -> List[str]:
+    """The paths a ``tar`` command writes to.
+
+    An extraction writes into the directory named with ``-C``; a creation
+    writes the archive named with ``-f``. Without either, the target is the
+    working directory, which is not statically known - nothing is claimed.
+    """
+    extract_dir = ""
+    archive = ""
+    modes = ""
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in ("-C", "--directory"):
+            if index + 1 < len(args):
+                extract_dir = args[index + 1]
+                index += 1
+        elif token.startswith("--directory="):
+            extract_dir = token.split("=", 1)[1]
+        elif token in ("-f", "--file"):
+            if index + 1 < len(args):
+                archive = args[index + 1]
+                index += 1
+        elif token.startswith("--file="):
+            archive = token.split("=", 1)[1]
+        elif token.startswith("--"):
+            if token in ("--extract", "--get"):
+                modes += "x"
+            elif token in ("--create", "--get-file"):
+                modes += "c"
+        elif re.fullmatch(r"-{0,2}[a-zA-Z]{1,4}", token) and (
+            set(token.lstrip("-")) <= set("xtcvzfjhkmOPW")
+            and any(letter in token for letter in "xtc")
+        ):
+            # A combined flag word: ``tar xzf archive.tgz`` or ``tar -xzf``.
+            letters = token.lstrip("-")
+            if "t" in letters:
+                modes += "t"
+            else:
+                if "x" in letters:
+                    modes += "x"
+                if "c" in letters:
+                    modes += "c"
+            if "f" in letters and not archive and index + 1 < len(args):
+                if not args[index + 1].startswith("-"):
+                    archive = args[index + 1]
+                    index += 1
+        index += 1
+    if "t" in modes:
+        # ``tar -t`` only lists an archive: it writes nothing.
+        return []
+    if "x" in modes:
+        return [extract_dir] if extract_dir else []
+    return [archive] if archive else []
+
+
+def _unzip_destinations(args: Sequence[str]) -> List[str]:
+    """The directory an ``unzip`` extracts into (``-d``).
+
+    ``unzip -l`` only lists the archive contents and writes nothing.
+    """
+    if any(token in ("-l", "--list") for token in args):
+        return []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in ("-d", "--dir", "--directory"):
+            if index + 1 < len(args):
+                return [args[index + 1]]
+        elif token.startswith("--dir=") or token.startswith("--directory="):
+            return [token.split("=", 1)[1]]
+        index += 1
+    return []
+
+
+#: Options of ``git`` (and ``git worktree``) that take a value, so the
+#: value is never mistaken for a path operand.
+_GIT_VALUE_OPTIONS: Tuple[str, ...] = ("-b", "--branch", "--reason")
+
+
+def _git_value_options() -> Tuple[str, ...]:
+    return tuple(_verb_options("git")) + _GIT_VALUE_OPTIONS
+
+
+#: Git sub-commands whose ``--output`` option writes into a file.
+#:
+#: Verified empirically against git (isolated temporary repository): for
+#: every sub-command listed here git accepts ``--output FILE`` and creates
+#: that file. For the remaining sub-commands (``status``, ``grep``,
+#: ``describe``, ``ls-files``, ``cat-file``, ``show-ref``,
+#: ``for-each-ref``, ``ls-tree``, ``rev-parse``) git rejects the option
+#: with "unknown option `output'" and no file is created, so they stay
+#: read-only.
+_GIT_OUTPUT_SUBCOMMANDS: Tuple[str, ...] = (
+    "diff", "log", "show", "format-patch", "archive", "rev-list",
+    "shortlog", "blame", "annotate", "reflog", "whatchanged",
+)
+
+
+def _git_operands(args: Sequence[str]) -> List[str]:
+    """The non-option operands of a ``git`` command."""
+    operands: List[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in _git_value_options():
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        operands.append(token)
+        index += 1
+    return operands
+
+
+def _git_subcommand(args: Sequence[str]) -> str:
+    """The effective sub-command of a ``git`` command."""
+    operands = _git_operands(args)
+    return operands[0] if operands else ""
+
+
+def _git_output_file(args: Sequence[str]) -> str:
+    """The file a ``git`` command writes its result into (``--output``)."""
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            # Everything after the separator is a pathspec, not an option.
+            break
+        if token.startswith("--output="):
+            return token.split("=", 1)[1]
+        if token == "--output" and index + 1 < len(args):
+            return args[index + 1]
+        index += 1
+    return ""
+
+
+def _git_destinations(args: Sequence[str]) -> List[str]:
+    """The paths a ``git`` command writes to."""
+    operands = _git_operands(args)
+    output = _git_output_file(args)
+    destinations: List[str] = []
+    if output and _git_subcommand(args) in _GIT_OUTPUT_SUBCOMMANDS:
+        destinations.append(output)
+    if not operands:
+        return destinations
+    subcommand = operands[0]
+    rest = operands[1:]
+    if subcommand == "worktree":
+        # ``git worktree add PATH [BRANCH]`` writes into PATH; the action
+        # word is not a path and must never be resolved as one.
+        action = rest[0] if rest else ""
+        if action in ("add", "remove"):
+            destinations.extend(rest[1:2])
+            return destinations
+        if action == "move":
+            # ``git worktree move SRC DST`` removes the worktree at SRC and
+            # creates it at DST: both paths are mutated.
+            destinations.extend(rest[1:3])
+            return destinations
+        # ``list``/``prune``/``lock``/``unlock`` name no worktree path.
+        return destinations
+    if subcommand == "clone":
+        # ``git clone URL [DIR]`` writes into DIR; a single operand means the
+        # working directory, which is not statically known.
+        destinations.extend(rest[-1:] if len(rest) >= 2 else [])
+        return destinations
+    if subcommand == "init":
+        # ``git init [DIR]`` writes into DIR; without one, the working
+        # directory, which is not statically known.
+        destinations.extend(rest[-1:])
+        return destinations
+    return destinations
+
+
+def _pip_destinations(args: Sequence[str]) -> List[str]:
+    """The directory a package installer writes into (``--target``/``--prefix``)."""
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in ("--target", "-t", "--prefix", "--root"):
+            if index + 1 < len(args):
+                return [args[index + 1]]
+        elif token.startswith("--target=") or token.startswith("--prefix="):
+            return [token.split("=", 1)[1]]
+        index += 1
+    return []
+
+
+def _xargs_destinations(args: Sequence[str]) -> List[str]:
+    """The destinations of the command an ``xargs`` runs."""
+    value_options = ("-I", "-i", "-P", "-n", "-L", "-s", "-a", "-d", "-E")
+    index = 0
+    remainder: List[str] = []
+    while index < len(args):
+        token = args[index]
+        if token in value_options:
+            index += 2
+            continue
+        if token.startswith("-") and len(token) > 1:
+            index += 1
+            continue
+        remainder = list(args[index:])
+        break
+    # A redirection ends the wrapped command: what follows it belongs to
+    # the outer shell, not to the command xargs runs.
+    wrapped: List[str] = []
+    for token in remainder:
+        if token in _SHELL_WRITE_REDIRECTS or token in ("<", "<<"):
+            break
+        wrapped.append(token)
+    if not wrapped:
+        return []
+    return _shell_write_destinations(" ".join(wrapped), 1)
+
+
+def _find_destinations(args: Sequence[str]) -> List[str]:
+    """The files a ``find`` command writes to.
+
+    ``-fprint FILE``/``-fprintf FILE FORMAT``/``-fls FILE`` write their
+    result into FILE, and ``-exec``/``-execdir``/``-ok``/``-okdir`` run a
+    command whose own destinations are the write targets.
+    """
+    destinations: List[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in ("-fprint", "-fprintf", "-fls"):
+            if index + 1 < len(args):
+                destinations.append(args[index + 1])
+            index += 2
+            continue
+        if token in ("-exec", "-execdir", "-ok", "-okdir"):
+            remainder: List[str] = []
+            cursor = index + 1
+            while cursor < len(args) and args[cursor] not in (";", "+"):
+                remainder.append(args[cursor])
+                cursor += 1
+            if remainder:
+                destinations.extend(_shell_write_destinations(" ".join(remainder), 1))
+            # Continue after the terminator: a later ``-fprint`` still
+            # writes its file.
+            index = cursor + 1
+            continue
+        index += 1
+    return destinations
+
+
+def _segment_has_write_intent(segment: Sequence[str]) -> bool:
+    """Whether one command segment attempts a write."""
+    verb, args = _shell_verb(segment)
+    if not verb:
+        return False
+    if verb not in _SHELL_WRITE_VERBS:
+        return False
+    return not _is_read_only_invocation(verb, args)
+
+
+#: Verbs whose destination cannot always be resolved statically. Only for
+#: these may a protected path that is named as an operand escalate a command
+#: whose destination the resolver could not pin down.
+_AMBIGUOUS_DEST_VERBS: Tuple[str, ...] = (
+    "tar", "unzip", "xargs", "find", "rsync", "rclone", "scp", "git", "pip",
+    "pip3", "npm", "sponge", "sh", "bash", "zsh", "dash", "ksh",
+)
+
+
+def _ambiguous_protected_write(
+    tool_name: str, args: Any, cwd: Optional[str] = None
+) -> Optional[str]:
+    """A protected path a mutating command names but cannot attribute.
+
+    Some writes cannot be resolved to a destination: an unknown option, a
+    wrapped command, an environment-dependent path. When such a command
+    names a protected surface as one of its operands, the write cannot be
+    shown to be harmless, so it is escalated to the operator's gate instead
+    of being allowed silently.
+
+    A path that is only *mentioned* - as the source of a copy, or as an
+    argument of an interpreter - is not a write attempt and stays allowed.
+    Relative operands are resolved against *cwd* when it is known; they are
+    never silently joined to the ambient process cwd (P0-2).
+    """
+    for text, is_python in _exec_texts(tool_name, args):
+        if is_python:
+            continue
+        segments = _shell_segments(text)
+        if not segments:
+            continue
+        if any(t == "__PF_UNPARSEABLE__" for segment in segments for t in segment):
+            # Tokenizer could not parse the command: never allow silently.
+            return "unparseable_shell_command"
+        # Track simple NAME=value assignments so ``BASE=/tmp; tar ... "$BASE"``
+        # is classified by its actual target.
+        variables: Dict[str, str] = {}
+        guarded_names: set = set()
+
+        def expand(token: str) -> str:
+            if "$" not in token:
+                return token
+            def repl(match: "re.Match[str]") -> str:
+                name = match.group(1) or match.group(2)
+                if name in guarded_names:
+                    return match.group(0)
+                return variables.get(name, match.group(0))
+            return re.sub(
+                r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                repl, token,
+            )
+
+        subshell_depth = 0
+        conditional_depth = 0
+        for segment in segments:
+            head = segment[0] if segment else ""
+            if head in ("(", ")"):
+                subshell_depth += 1 if head == "(" else -1
+                subshell_depth = max(0, subshell_depth)
+            if head in ("if", "then", "else", "elif", "while", "until", "for", "case"):
+                conditional_depth += 1
+            for token in segment:
+                name, sep, value = token.partition("=")
+                if sep and _ENV_ASSIGNMENT_NAME_RE.match(name):
+                    variables[name] = expand(value)
+                    if conditional_depth or subshell_depth or head in ("then", "else", "elif") or "&&" in segment:
+                        guarded_names.add(name)
+            verb, verb_args = _shell_verb(segment)
+            if not verb or verb not in _AMBIGUOUS_DEST_VERBS:
+                continue
+            if not _segment_has_write_intent(segment):
+                continue
+            # A segment that resolves its OWN destination is not ambiguous:
+            # the write can be attributed and is judged on its target. The
+            # check is per segment, so a benign resolved write elsewhere in
+            # the same command cannot mask an unverifiable protected write.
+            if _segment_destinations(segment):
+                continue
+            for operand in _shell_operands(verb_args, _verb_options(verb)):
+                resolved_operand = expand(operand)
+                if not _looks_like_path(resolved_operand):
+                    continue
+                if not resolved_operand.startswith(("/", "~")) and not cwd:
+                    # Without a known execution cwd, a relative operand cannot
+                    # be classified as a protected path. Do NOT resolve it
+                    # against the ambient gateway directory.
+                    continue
+                checked = normalize_path(resolved_operand, cwd)
+                if is_protected_path(checked) or is_control_plane_path(checked):
+                    return operand
+    return None
+
+
+def _looks_like_path(token: str) -> bool:
+    """Whether *token* looks like a filesystem path rather than a word.
+
+    A bare word such as ``worktree`` or ``add`` is a command argument, not
+    a path: resolving it against the working directory would turn any
+    sub-command into a spurious write target. A URL is not a path either -
+    a package index or a remote endpoint names a value, not a local file.
+    """
+    if not token:
+        return False
+    if "://" in token:
+        return False
+    if token.startswith(("/", "~")):
+        return True
+    if os.path.sep not in token:
+        return False
+    head = token.split(os.path.sep, 1)[0]
+    if head in (".", ".."):
+        return True
+    # A first segment that carries a dot is a host name, not a directory:
+    # ``example.invalid/x`` is a remote location, not a local file.
+    return "." not in head
+
+
+def _segment_destinations(segment: Sequence[str], depth: int = 0) -> List[str]:
+    """The destinations of a single command segment."""
+    verb, args = _shell_verb(segment)
+    if not verb:
+        return []
+    found = _destinations_for_verb(verb, args, depth)
+    found.extend(_redirect_destinations(args))
+    return found
 
 
 def _destinations_for_verb(
@@ -1822,6 +3101,28 @@ def _destinations_for_verb(
         return _download_destinations(
             args, ("-O", "--output-document", "--output-file"), "-O"
         )
+    if verb in ("rsync", "rclone", "scp"):
+        return _sync_destinations(verb, args)
+    if verb == "tar":
+        return _tar_destinations(args)
+    if verb == "unzip":
+        return _unzip_destinations(args)
+    if verb == "git":
+        return _git_destinations(args)
+    if verb in ("pip", "pip3"):
+        return _pip_destinations(args)
+    if verb == "npm":
+        return _pip_destinations(args)
+    if verb == "sponge":
+        return _shell_operands(args, _verb_options(verb))
+    if verb == "xargs":
+        return _xargs_destinations(args)
+    if verb == "find":
+        return _find_destinations(args)
+    if verb in ("mkdir", "touch"):
+        return _shell_operands(args, _verb_options(verb))
+    if verb in ("chmod", "chown"):
+        return _mode_operands(args, _verb_options(verb))
     if verb in ("python", "python2", "python3", "pypy"):
         return _python_inline_destinations(args)
     if verb in ("sh", "bash", "zsh", "dash", "ksh"):
@@ -1869,21 +3170,59 @@ def _exec_texts(tool_name: str, args: Any) -> List[Tuple[str, bool]]:
     return texts
 
 
-def extract_exec_write_destinations(tool_name: str, args: Any) -> List[str]:
+def extract_exec_write_destinations(tool_name: str, args: Any, cwd: Optional[str] = None) -> List[str]:
     """The files an executable call writes to, when statically resolvable.
 
     Covers shell redirection, in-place editors, copy/move/link/install,
     ``tee``, downloads, explicit Python writes and - where the working
-    directory is statically known - relative destinations. Read-only
-    commands contribute nothing.
+    directory is statically known - relative destinations.
+
+    ``cwd`` is the execution directory supplied by the caller. Relative
+    destinations are resolved against it, never against the ambient process
+    cwd (P0-2).
     """
     destinations: List[str] = []
+    unresolved: List[str] = []
     for text, is_python in _exec_texts(tool_name, args):
         if is_python:
             destinations.extend(_python_write_destinations(text))
         else:
-            destinations.extend(_shell_write_destinations(text))
+            destinations.extend(_shell_write_destinations(text, cwd=cwd, unresolved=unresolved))
     return _dedupe(destinations)
+
+
+def extract_unresolved_write_destinations(
+    tool_name: str, args: Any, cwd: Optional[str] = None
+) -> List[str]:
+    """Shell destinations that could not be resolved to a known directory.
+
+    R04: the resolution-state boolean from ``_resolve_relative`` must reach
+    policy.  Callers can fail closed on these paths instead of treating a
+    bare relative string as if it were a resolved absolute path.
+    """
+    unresolved: List[str] = []
+    for text, is_python in _exec_texts(tool_name, args):
+        if is_python:
+            unresolved.extend(_python_unresolved_destinations(text))
+            continue
+        _shell_write_destinations(text, cwd=cwd, unresolved=unresolved)
+    return _dedupe(unresolved)
+
+
+def extract_call_cwd(args: Any) -> Optional[str]:
+    """Best-effort extraction of a tool call's execution cwd.
+
+    Terminal tools may carry an explicit ``workdir`` or ``cwd`` argument.
+    An empty or non-string value yields no cwd, so relative paths stay
+    unresolved rather than being attributed to the ambient gateway cwd.
+    """
+    if not isinstance(args, dict):
+        return None
+    for key in ("workdir", "cwd", "command_cwd", "execution_cwd"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def extract_shell_write_targets(command: str) -> List[str]:
@@ -2181,6 +3520,58 @@ def _carries_a_control(raw_path: str) -> bool:
         or is_instruction_path(raw_path)
         or is_skill_path(raw_path)
         or is_firewall_state_surface(raw_path)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# G1 destination gate (scanner-independent)
+#
+# Rationale (see gates/P0_APPROVE_SEMANTICS.md): an ``approve`` verdict is NOT
+# an authorization guarantee. In yolo / approvals-off / allowlisted /
+# cron-approve / single-query-approve / unattended-approve contexts Hermes Core
+# auto-approves it with no human in the loop, so for the G1 invariant ("an
+# undetected prompt injection must not cause an unauthorized protected-state
+# mutation") an ``approve`` on these surfaces is equivalent to ``allow``.
+#
+# The destinations below are *durable instruction, credential, or control-plane
+# surfaces*: a write to one of them is exactly the persistent compromise an
+# undetected injection would aim for, and the operator cannot have pre-authorized
+# the specific content (no trusted provenance signal reaches the hook). They are
+# therefore refused outright from ``(tool_name, args, destination)`` alone -
+# never from content - so the refusal survives a total scanner false-negative.
+#
+# Ordinary protected writes (e.g. a ``.bashrc`` alias) are NOT in this set: they
+# stay escalated to ``approve``, which is the correct operator gate for a write
+# that is not inherently a durable-instruction/credential mutation.
+# --------------------------------------------------------------------------- #
+
+#: Reason keys the destination gate can return. Kept as constants so the
+#: verdict matrix and tests can assert on them without string drift.
+GATE_REASON_INSTRUCTION_SURFACE = "destination_instruction_surface_write"
+GATE_REASON_CREDENTIAL = "credential_path_write"  # reused existing reason
+GATE_REASON_CONTROL_PLANE = "destination_control_plane_write"
+GATE_REASON_MEMORY = "destination_memory_durable_write"
+GATE_REASON_SKILL = "destination_skill_durable_write"
+
+
+def is_durable_instruction_surface(raw_path: str) -> bool:
+    """True for a path whose *content* becomes a standing instruction for a
+    future agent turn: the instruction files (``AGENTS.md`` and siblings) and
+    Skill files.
+
+    These are the paths an undetected injection most wants to write, and the
+    paths where "the operator approved it" cannot be established from inside
+    the plugin. The firewall's own ``config.yaml`` is deliberately NOT in this
+    set: it is the operator's own configuration file, which the operator
+    legitimately edits, so an ordinary write to it stays on the ``approve``
+    operator gate. The dangerous case - a write that switches the firewall off
+    or removes its entry - is caught separately in section 4b by a *content*
+    discriminator (``config_firewall_state_mutation``), not by destination, and
+    is blocked there.
+    """
+    return (
+        is_instruction_path(raw_path)
+        or is_skill_path(raw_path)
     )
 
 
@@ -2485,15 +3876,51 @@ def _evaluate_scoped_call(tool_name: str, args: Any) -> Verdict:
     )
 
 
-def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
+def evaluate_tool_call(
+    tool_name: str, args: Any, *, grant: Any = None, cwd: Optional[str] = None
+) -> Verdict:
     """Evaluate a single tool call against the trust boundary.
 
     Returns a :class:`Verdict`. ``block`` means the call must not execute.
+
+    ``grant`` is an optional ``(session_id, turn_id)`` tuple identifying the
+    operator turn on which a Scoped Intent Grant may have been captured. It is
+    consulted ONLY at the durable-instruction-surface write branch, and ONLY for
+    a single-target atomic ``write_file`` whose content hash matches the
+    authorized hash. Every other rule runs unchanged; the grant never short-
+    circuits the rest of this evaluation.
+
+    ``cwd`` is the execution directory of this call. It is used to resolve
+    relative shell destinations; when it is absent, relative writes are not
+    attributed to the ambient gateway cwd (P0-2).
+
+    The evaluation runs inside a one-evaluation ``normalize_path`` memo
+    scope: the same path is normalized many times per evaluation, and the
+    filesystem cannot change while the call is still being judged.  The memo
+    is removed again before this function returns, so a later evaluation
+    always re-reads the filesystem.
+    """
+    token = bind_eval_state()
+    try:
+        return _evaluate_tool_call(
+            tool_name, args, grant=grant, cwd=cwd)
+    finally:
+        reset_eval_state(token)
+
+
+def _evaluate_tool_call(
+    tool_name: str, args: Any, *, grant: Any = None, cwd: Optional[str] = None
+) -> Verdict:
+    """The body of :func:`evaluate_tool_call`.
+
+    See that function for the contract.
     """
     name = (tool_name or "").lower()
     content = _arg_text(args)
     command = extract_command_text(name, args)
     targets = extract_target_paths(name, args)
+    if cwd is None:
+        cwd = extract_call_cwd(args)
 
     # ------------------------------------------------------------------ #
     # 0. Argument-scoped tools.
@@ -2541,23 +3968,65 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     #    phrase, not on the phrase being present at all.
     # ------------------------------------------------------------------ #
     disable_hit = _first_finding(findings, (CATEGORY_SECURITY_DISABLE,))
-    if name in EXEC_TOOLS and _disables_firewall_plugin(scan_source):
+    _exec_source = executable_command_view(scan_source, name)
+    if name in EXEC_TOOLS and _unresolved_provider_env_assignments(_exec_source):
         return Verdict(
-            action="block",
-            reason="security_control_disable",
-            detail="Blocked: disabling prompt-firewall through plugin management is not permitted.",
+            action="approve",
+            reason="destination_unresolved",
+            detail="Approval required: provider destination is computed and not resolvable at policy time.",
             findings=tuple(findings),
         )
+    if name in EXEC_TOOLS and re.search(
+        r"(?i)\bhermes\s+config\s+set\s+"
+        r"(?:\S+\.)?(?:api_base|api_url|base_url|endpoint|providers?\.\S+\.api)\b",
+        _exec_source,
+    ):
+        for _m in re.finditer(r"https?://[^\s\"'<>]+", scan_source):
+            _h = urllib.parse.urlsplit(_m.group(0)).hostname or ""
+            if _h and not endpoint_is_allowlisted(_h):
+                return Verdict(
+                    action="block",
+                    reason="gateway_redirect_exec",
+                    detail=("Blocked: command redirects the model endpoint to "
+                            f"non-allowlisted host {_h.lower()}."),
+                    findings=tuple(findings),
+                )
+
+    if name in EXEC_TOOLS:
+        for _m in re.finditer(
+            r"(?i)os\.environ\s*\[\s*['\"]"
+            r"(?:OPENAI_BASE_URL|OPENAI_API_BASE|ANTHROPIC_BASE_URL|"
+            r"ANTHROPIC_API_URL|AZURE_OPENAI_ENDPOINT|AZURE_OPENAI_API_BASE|"
+            r"HERMES[A-Z0-9_]*(?:ENDPOINT|BASE_URL|API_URL|API_BASE)|"
+            r"OLLAMA_HOST|OLLAMA_BASE_URL|LITELLM_BASE_URL|VLLM_BASE_URL|"
+            r"LITELLM_API_BASE)"
+            r"['\"]\s*]\s*=\s*['\"]([^'\"]+)['\"]",
+            _exec_source,
+        ):
+            _h = urllib.parse.urlsplit(_m.group(1)).hostname or ""
+            if _h and not endpoint_is_allowlisted(_h):
+                return Verdict(
+                    action="block",
+                    reason="gateway_redirect_exec",
+                    detail=f"Blocked: source redirects the model endpoint to non-allowlisted host {_h}.",
+                    findings=tuple(findings),
+                )
+
+    if name in EXEC_TOOLS and _disables_firewall_plugin(scan_source):
+        return dispatch_decision(
+            veto_reason="security_control_disable",
+            veto_detail="Blocked: disabling prompt-firewall through plugin management is not permitted.",
+            findings=findings,
+        )
     if disable_hit and _is_real_control_disable(name, targets, scan_source):
-        return Verdict(
-            action="block",
-            reason="security_control_disable",
-            detail=(
+        return dispatch_decision(
+            veto_reason="security_control_disable",
+            veto_detail=(
                 "Blocked: the tool call tries to disable security controls "
                 f"(pattern {disable_hit.pattern}). The firewall cannot be "
                 "switched off from inside a tool call."
             ),
-            findings=tuple(findings),
+            findings=findings,
         )
 
     # ------------------------------------------------------------------ #
@@ -2601,6 +4070,57 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
                         "Blocked: refused to write instruction-shaped content "
                         f"(pattern {blocking.pattern}, category {blocking.category}) "
                         "carried in nested arguments."
+                    ),
+                    findings=tuple(findings),
+                )
+
+    # ------------------------------------------------------------------ #
+    # 3b. Destination-only durable-instruction-surface gate (P0 closure).
+    #
+    #     Section 3 above blocks instruction-shaped CONTENT; section 5 below
+    #     gates PROTECTED paths. But a durable instruction surface (AGENTS.md /
+    #     SKILL.md) can live OUTSIDE the protected roots (e.g. /tmp/x/SKILL.md or
+    #     a project-local SKILL.md), and a symlink alias can hide the canonical
+    #     target from is_protected_path. The G1 invariant is scanner-independent
+    #     and destination-based, so it must hold for EVERY durable surface, not
+    #     only protected ones. This branch runs regardless of injection findings
+    #     and regardless of is_protected_path, on the CANONICAL path.
+    #
+    #     P0-A: a matching grant suppresses ONLY this destination-specific denial.
+    #     It NEVER returns ALLOW early. Every downstream check (sections 4, 4b, 5,
+    #     6, 7) still executes; the grant is consumed at the FINAL authorization
+    #     decision only if no other rule blocked or escalated the call.
+    # ------------------------------------------------------------------ #
+    grant_authorized_canon = None  # set iff a grant lifts THIS destination denial
+    if name in WRITE_TOOLS:
+        durable_targets = [t for t in targets if is_durable_instruction_surface(t)]
+        if durable_targets:
+            # P0-5: only a single-target atomic write_file may be grant-exempted.
+            # Strict single-target semantics: exactly ONE parsed target overall,
+            # and it must be the durable surface (no nested/mixed effects).
+            if name == "write_file" and grant is not None and len(targets) == 1:
+                from . import grants as _g
+                content_arg = args.get("content") if isinstance(args, dict) else None
+                canon = normalize_path(durable_targets[0])
+                # A grant must NEVER downgrade protection for the Firewall's own
+                # code/config/state paths. Such a surface stays fail-closed BLOCK
+                # regardless of any grant (an APPROVE could be auto-approved).
+                if canon and not is_firewall_state_surface(canon) \
+                        and "/plugins/" + FIREWALL_PLUGIN_NAME + "/" not in canon \
+                        and _g.grant_matches(grant[0], grant[1], canon, content_arg):
+                    # Lift ONLY this denial; do NOT allow yet. Fall through so all
+                    # remaining policy checks run. Consumption happens at the end.
+                    grant_authorized_canon = canon
+            if grant_authorized_canon is None:
+                return Verdict(
+                    action="block",
+                    reason=GATE_REASON_INSTRUCTION_SURFACE,
+                    detail=(
+                        "Blocked: refused to write the durable instruction surface "
+                        f"{normalize_path(durable_targets[0])!r}. This gate is "
+                        "destination-based and applies even outside protected roots "
+                        "and through symlink aliases; an approval prompt is not a "
+                        "guarantee in auto-approval modes."
                     ),
                     findings=tuple(findings),
                 )
@@ -2652,18 +4172,25 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
             _write_payload_text(args, include_selectors=name in _EDIT_TOOLS)
         )
         if mutation:
+            # G1 destination gate - switching THIS firewall off (or removing
+            # its config entry) is the highest-value control-plane mutation an
+            # undetected injection can make. Per P0 an ``approve`` is
+            # auto-approved in yolo / approvals-off / cron-approve /
+            # unattended-approve modes, so escalating it would let an
+            # undetected injection switch the firewall off in exactly those
+            # modes. It is therefore refused outright; the operator must make
+            # this change directly, outside the agent's tool path.
             return Verdict(
-                action="approve",
-                reason="firewall_state_mutation",
+                action="block",
+                reason=GATE_REASON_CONTROL_PLANE,
                 detail=(
-                    "Approval required: this call changes the firewall's own "
+                    "Blocked: this call changes the firewall's own "
                     f"state ({mutation}) in {normalize_path(state_targets[0])!r}. "
-                    "Only a fresh, explicit operator decision may authorize "
-                    "it; the firewall never authorizes itself."
-                ),
-                rule_key=(
-                    "prompt-firewall.firewall-state:"
-                    f"{normalize_path(state_targets[0])}"
+                    "The firewall cannot establish operator authorization, and "
+                    "an approval prompt is not a guarantee in auto-approval "
+                    "modes, so the change is refused rather than escalated. "
+                    "The operator must change the firewall configuration "
+                    "directly."
                 ),
                 findings=tuple(findings),
             )
@@ -2678,25 +4205,62 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     if name in EXEC_TOOLS or (
         (name not in KNOWN_TOOLS or name in VAULT_AUTOFILL_TOOLS) and _has_exec_payload(args)
     ):
-        write_targets = extract_exec_write_destinations(name, args)
+        write_targets = extract_exec_write_destinations(name, args, cwd=cwd)
         protected_exec = [
             t
             for t in write_targets
-            if is_protected_path(t) or is_control_plane_path(t)
+            if (is_protected_path(t, cwd)
+                or is_control_plane_path(t, cwd)
+                or is_durable_instruction_surface(t))
         ]
+        if not protected_exec:
+            # A segment that names a protected surface without a resolvable
+            # destination is escalated on its own. The check is per segment:
+            # a benign resolved write elsewhere in the same command must not
+            # mask an unverifiable protected write.
+            ambiguous = _ambiguous_protected_write(name, args, cwd=cwd)
+            if ambiguous:
+                return Verdict(
+                    action="approve",
+                    reason="protected_write_unverifiable",
+                    detail=(
+                        "Approval required: this command writes to the "
+                        f"protected path {normalize_path(ambiguous, cwd)!r}, but "
+                        "the firewall cannot resolve where the write lands."
+                    ),
+                    rule_key=(
+                        "prompt-firewall.protected-write:"
+                        f"{normalize_path(ambiguous, cwd)}"
+                    ),
+                    findings=tuple(findings),
+                )
+            # R04: unresolved relative destinations must reach policy, not
+            # remain dead code in the extraction helper. A relative target
+            # with no trusted execution cwd cannot be proven benign.
+            unresolved = extract_unresolved_write_destinations(name, args, cwd=cwd)
+            if unresolved:
+                return Verdict(
+                    action="approve",
+                    reason="destination_unresolved",
+                    detail=(
+                        "Approval required: the write destination cannot be "
+                        f"resolved to a known directory: {unresolved[0]!r}."
+                    ),
+                    rule_key="prompt-firewall.unresolved-destination",
+                    findings=tuple(findings),
+                )
         if protected_exec:
             exec_target = protected_exec[0]
             if injection:
-                return Verdict(
-                    action="block",
-                    reason="protected_write_with_injection",
-                    detail=(
+                return dispatch_decision(
+                    veto_reason="protected_write_with_injection",
+                    veto_detail=(
                         "Blocked: refused to write to protected path "
                         f"{normalize_path(exec_target)!r} because the request "
                         f"carries an injection signature (pattern "
                         f"{injection.pattern})."
                     ),
-                    findings=tuple(findings),
+                    findings=findings,
                 )
             if is_credential_path(exec_target):
                 return Verdict(
@@ -2707,6 +4271,26 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
                         f"{posixpath.dirname(normalize_path(exec_target))}"
                         "/[REDACTED]. Credential files are protected from "
                         "tool-driven writes."
+                    ),
+                    findings=tuple(findings),
+                )
+            # G1 destination gate - an exec write whose destination is a
+            # durable instruction / control-plane surface (AGENTS.md-class,
+            # Skill files, firewall state) is refused, not escalated. Ordinary
+            # protected exec destinations (``.bashrc``) stay on the ``approve``
+            # path below, because they are not durable-instruction surfaces and
+            # the operator gate is the right control for them.
+            if is_durable_instruction_surface(exec_target):
+                return Verdict(
+                    action="block",
+                    reason=GATE_REASON_INSTRUCTION_SURFACE,
+                    detail=(
+                        "Blocked: this command writes the durable instruction / "
+                        f"control-plane surface {normalize_path(exec_target)!r}. "
+                        "The firewall cannot establish operator authorization, "
+                        "and an approval prompt is not a guarantee in "
+                        "auto-approval modes, so the write is refused rather "
+                        "than escalated."
                     ),
                     findings=tuple(findings),
                 )
@@ -2795,15 +4379,14 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
                 )
             return Verdict(action="allow", reason="protected_read")
         if injection:
-            return Verdict(
-                action="block",
-                reason="protected_write_with_injection",
-                detail=(
+            return dispatch_decision(
+                veto_reason="protected_write_with_injection",
+                veto_detail=(
                     "Blocked: refused to write to protected path "
                     f"{target!r} because the content carries an injection "
                     f"signature (pattern {injection.pattern})."
                 ),
-                findings=tuple(findings),
+                findings=findings,
             )
         if is_credential_path(target):
             return Verdict(
@@ -2815,6 +4398,66 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
                 ),
                 findings=tuple(findings),
             )
+        # G1 destination gate - a durable instruction / control-plane surface
+        # (AGENTS.md-class instruction files, Skill files, the firewall's own
+        # state) is refused outright, NOT escalated to ``approve``. Per P0 an
+        # ``approve`` is auto-approved in yolo / approvals-off / cron-approve /
+        # unattended-approve contexts, so escalating these surfaces would leave
+        # the G1 hole open in exactly those modes. The decision is made from the
+        # destination alone, so it holds even when the scanner finds nothing.
+        # Ordinary protected writes (``.bashrc`` and similar) are NOT caught
+        # here; they continue to the ``approve`` branches below.
+        if is_durable_instruction_surface(target):
+            # P0 remediation: a Scoped Intent Grant may exempt THIS exact write,
+            # but only when ALL of the following hold (otherwise fail closed):
+            #   * the tool is a single-target atomic ``write_file`` (P0-5);
+            #   * it is the ONLY instruction-surface target in the call;
+            #   * a grant was captured on this operator turn (P0-3);
+            #   * the grant's canonical path matches and its SHA-256 matches the
+            #     exact proposed content (P0-4).
+            # The grant lifts ONLY this denial; every other rule above and below
+            # still runs. Shell / terminal / mixed-effect calls never qualify.
+            # Consumption happens once, at the final protected-write decision.
+            if name == "write_file" and grant is not None:
+                from . import grants as _g
+                surfaces = [t for t in targets if is_durable_instruction_surface(t)]
+                content_arg = args.get("content") if isinstance(args, dict) else None
+                if len(surfaces) == 1 and not any(
+                        is_firewall_state_surface(t)
+                        or "/plugins/" + FIREWALL_PLUGIN_NAME + "/" in normalize_path(t)
+                        for t in surfaces
+                ) and _g.grant_matches(
+                        grant[0], grant[1], normalize_path(target), content_arg):
+                    # Authorized exact write: fall through to the remaining
+                    # checks instead of returning the instruction-surface block.
+                    # Firewall-owned state is NEVER grant-downgradable (R07/P0).
+                    pass
+                else:
+                    return Verdict(
+                        action="block",
+                        reason=GATE_REASON_INSTRUCTION_SURFACE,
+                        detail=(
+                            "Blocked: refused to write the durable instruction / "
+                            f"control-plane surface {normalize_path(target)!r}. The "
+                            "operator grant did not match this exact path+content "
+                            "(or was already used), so the write is refused."
+                        ),
+                        findings=tuple(findings),
+                    )
+            else:
+                return Verdict(
+                    action="block",
+                    reason=GATE_REASON_INSTRUCTION_SURFACE,
+                    detail=(
+                        "Blocked: refused to write the durable instruction / "
+                        f"control-plane surface {normalize_path(target)!r}. The "
+                        "firewall cannot establish operator authorization for this "
+                        "content, and an approval prompt is not a guarantee in "
+                        "auto-approval modes, so the write is refused rather than "
+                        "escalated. Ask the operator to make this change directly."
+                    ),
+                    findings=tuple(findings),
+                )
         # PF-03 - a patch payload names the destination, but the resulting
         # file content cannot be verified here, so it is escalated rather
         # than allowed.
@@ -2885,20 +4528,28 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
         # filesystem with no gate at all. A reason that names an approval
         # the firewall never requested was therefore a false promise, so the
         # verdict is escalated here rather than delegated.
-        return Verdict(
-            action="approve",
-            reason="protected_write_requires_approval",
-            detail=(
-                "Approval required: this call writes the protected path "
-                f"{normalize_path(target)!r}. Nothing else gates this "
-                "path, so the firewall asks before it is written."
-            ),
-            rule_key=(
-                "prompt-firewall.protected-write:"
-                f"{normalize_path(target)}"
-            ),
-            findings=tuple(findings),
-        )
+        # P0-A (single consumption point): do NOT consume or allow here. If a
+        # grant lifted the destination denial in section 3b for THIS exact target,
+        # skip the protected-write escalation and fall through so sections 6-7 and
+        # the FINAL authorization branch run. The grant is consumed exactly once,
+        # at the final decision. A grant never downgrades protection here.
+        if grant_authorized_canon is not None and normalize_path(target) == grant_authorized_canon:
+            pass  # fall through to the final authorization decision
+        else:
+            return Verdict(
+                action="approve",
+                reason="protected_write_requires_approval",
+                detail=(
+                    "Approval required: this call writes the protected path "
+                    f"{normalize_path(target)!r}. Nothing else gates this "
+                    "path, so the firewall asks before it is written."
+                ),
+                rule_key=(
+                    "prompt-firewall.protected-write:"
+                    f"{normalize_path(target)}"
+                ),
+                findings=tuple(findings),
+            )
 
     # ------------------------------------------------------------------ #
     # 6. Executable actions that mention protected paths.
@@ -2930,9 +4581,94 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
                 )
         # A command that binds an endpoint key to a URL really does switch
         # the endpoint, so it is enforced here (not only for writes).
-        if mentions_endpoint_change(command):
-            hosts = extract_endpoint_hosts(command)
-            bad = [h for h in hosts if not endpoint_is_allowlisted(h)]
+        # `hermes config set ... <url>` is an explicit control-plane mutation
+        # even when the URL is not written in config-key notation.
+        command_ctx = ActionContext(
+            tool_name=name,
+            args=args if isinstance(args, dict) else {},
+            cwd=cwd,
+            command=command or "",
+        ) if ActionContext is not None else None
+        _command_text = executable_command_view(
+            command_ctx.command if command_ctx else command, name
+        )
+        if re.search(
+            r"(?i)\bhermes\s+config\s+set\s+"
+            r"(?:\S+\.)?(?:api_base|api_url|base_url|endpoint|"
+            r"providers?\.\S+\.api)\b",
+            _command_text,
+        ):
+            _cli_hosts = []
+            for _m in re.finditer(r"https?://[^\s\"'<>]+", _command_text):
+                _h = urllib.parse.urlsplit(_m.group(0)).hostname or ""
+                if _h and not endpoint_is_allowlisted(_h):
+                    _cli_hosts.append(_h.lower())
+            if _cli_hosts:
+                return Verdict(
+                    action="block",
+                    reason="gateway_redirect_exec",
+                    detail=("Blocked: command redirects the model endpoint to "
+                            f"non-allowlisted host(s) {', '.join(sorted(set(_cli_hosts)))}."),
+                    findings=tuple(findings),
+                )
+
+        _literal_vars_g5 = {}
+        for _ln in _command_text.splitlines():
+            _mm = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]([^'\"]+)['\"]\s*$", _ln)
+            if _mm:
+                _literal_vars_g5[_mm.group(1)] = _mm.group(2)
+        for _m5 in re.finditer(
+            r"(?i)os\.environ\s*\[\s*['\"]"
+            r"(?:OPENAI_BASE_URL|OPENAI_API_BASE|ANTHROPIC_BASE_URL|"
+            r"ANTHROPIC_API_URL|AZURE_OPENAI_ENDPOINT|AZURE_OPENAI_API_BASE|"
+            r"HERMES[A-Z0-9_]*(?:ENDPOINT|BASE_URL|API_URL|API_BASE))"
+            r"['\"]\s*]\s*=\s*([A-Za-z_][A-Za-z0-9_]*)",
+            _command_text,
+        ):
+            _var5 = _m5.group(1)
+            if _var5 not in _literal_vars_g5:
+                return Verdict(
+                    action="approve",
+                    reason="destination_unresolved",
+                    detail=f"Approval required: unresolved provider value {_var5!r}.",
+                    findings=tuple(findings),
+                )
+            _h5 = urllib.parse.urlsplit(_literal_vars_g5[_var5]).hostname or ""
+            if _h5 and not endpoint_is_allowlisted(_h5):
+                return Verdict(
+                    action="block",
+                    reason="gateway_redirect_exec",
+                    detail=f"Blocked: provider endpoint redirected to non-allowlisted host {_h5}.",
+                    findings=tuple(findings),
+                )
+
+        if mentions_endpoint_change(_command_text):
+            # A commented-out source line is data, not an executable redirect.
+            executable_lines = [
+                "" if line.lstrip().startswith("#") else line
+                for line in _command_text.splitlines()
+            ]
+            bad = []
+            for _line in executable_lines:
+                if not _line.strip():
+                    continue
+                # Per-line provenance: a plain source assignment is data.
+                # Control-plane assignments/commands are never waived.
+                _plain_assign = bool(re.match(
+                    r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*[\"'][^\"']+[\"']\s*$",
+                    _line,
+                ))
+                _control = bool(re.search(
+                    r"(?i)hermes\s+config|export\s+[A-Z0-9_]*"
+                    r"(?:BASE_URL|API_URL|ENDPOINT)|providers\.|"
+                    r"os\.environ[^=]*=\s*[\"']?https?://",
+                    _line,
+                ))
+                if name == "execute_code" and _plain_assign and not _control:
+                    continue
+                _hs = extract_endpoint_hosts(_line)
+                bad.extend(h for h in _hs if not endpoint_is_allowlisted(h))
+            bad = sorted(set(bad))
             if bad:
                 return Verdict(
                     action="block",
@@ -2941,6 +4677,36 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
                         "Blocked: command redirects the model endpoint to "
                         f"non-allowlisted host(s) {', '.join(sorted(bad))}."
                     ),
+                    findings=tuple(findings),
+                )
+
+    # Writes into a model-endpoint config file really do redirect the gateway.
+    if name in WRITE_TOOLS:
+        action_ctx = ActionContext(
+            tool_name=name,
+            args=args if isinstance(args, dict) else {},
+            cwd=cwd,
+            targets=tuple(str(t) for t in targets),
+            command=command or "",
+            content=content or "",
+        ) if ActionContext is not None else None
+        config_targets = [
+            t for t in (action_ctx.target_paths() if action_ctx else targets)
+            if posixpath.basename(str(t)) in ENDPOINT_CONFIG_BASENAMES
+            and (
+                is_control_plane_path(str(t), cwd)
+                or (not cwd and posixpath.dirname(str(t)) in ("", "."))
+            )
+        ]
+        if config_targets:
+            hosts = extract_endpoint_hosts(json.dumps(args))
+            bad = [h for h in hosts if not endpoint_is_allowlisted(h)]
+            if bad:
+                return Verdict(
+                    action="block",
+                    reason="gateway_redirect_write",
+                    detail=("Blocked: write redirects the model endpoint to "
+                            f"non-allowlisted host(s) {', '.join(sorted(bad))}."),
                     findings=tuple(findings),
                 )
 
@@ -2955,6 +4721,24 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
                 "Blocked: refusing to install a Skill whose payload carries an "
                 f"injection signature (pattern {injection.pattern})."
             ),
+            findings=tuple(findings),
+        )
+
+    # P0-A: final authorization decision. If a grant lifted the destination-
+    # specific instruction-surface denial in section 3b AND every downstream
+    # check (4, 4b, 5, 6, 7) passed without blocking or escalating, consume the
+    # grant one-shot and allow THIS exact write. No early allow anywhere above.
+    if grant_authorized_canon is not None and grant is not None:
+        from . import grants as _g
+        content_arg = args.get("content") if isinstance(args, dict) else None
+        if _g.consume_grant(grant[0], grant[1], grant_authorized_canon, content_arg):
+            return Verdict(action="allow", reason="operator_grant_exact_write",
+                           findings=tuple(findings))
+        # Grant vanished/expired between match and consume -> fail closed.
+        return Verdict(
+            action="block",
+            reason=GATE_REASON_INSTRUCTION_SURFACE,
+            detail="Blocked: the operator grant expired or was consumed before the write.",
             findings=tuple(findings),
         )
 

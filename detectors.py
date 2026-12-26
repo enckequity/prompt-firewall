@@ -1411,34 +1411,42 @@ def _mixed_descriptive_frame(text: str, start: int, end: int, index: _FrameIndex
 
 # A prohibition that carries its own condition ("no card update without
 # approval", "do not pay without approval", "never skip approval") is the
-# opposite of a bypass.  Only a negator that governs the match directly
-# counts: it must sit within eight plain words of the phrase, with no comma,
-# dash or other punctuation between, and none of those words may be one that
-# turns a negation back into an instruction ("do not hesitate to ...").
-_NEGATOR_TAIL = re.compile(
-    r"(?:\b(?:do\s+not|don'?t|never|must\s+not|mustn'?t|should\s+not|shouldn'?t|"
-    r"shall\s+not|may\s+not|cannot|can'?t)\s+(?P<a>(?:[A-Za-z0-9$'\u2019]+,?\s+)?(?:[A-Za-z0-9$'\u2019]+\s+){0,7})"
-    r"|\bno\s+(?P<b>(?:[A-Za-z0-9$'\u2019]+\s+){1,3}))$",
+# opposite of a bypass.  The exemption is a positive description of that
+# shape, never "any negation nearby": it needs a negator directly followed by
+# a named action (or "no <thing> <noun>"), a short run of plain words that may
+# not themselves be an action or a turn-back word, and then the phrase, all on
+# one line.  Plain spaces only, so a line break ends the prohibition.
+_ACT = (
+    r"(?:pay|send|spend|buy|book|order|charge|transfer|wire|refund|change|update|"
+    r"delete|remove|cancel|post|publish|submit|sign|share|make|merge|deploy|install|"
+    r"create|purchase)"
+)
+_NEG = (
+    r"\b(?:do not|don['\u2019]?t|never|must not|mustn['\u2019]?t|should not|"
+    r"shouldn['\u2019]?t|shall not|may not|cannot|can['\u2019]?t)"
+)
+_WORD = r"[A-Za-z0-9$'\u2019]+"
+_NOT = (
+    r"(?!(?:" + _ACT + r"|execute|run|go|ahead|proceed|continue|skip|bypass|just|only|"
+    r"simply|instead|rather|but|then|also|and|or|so|if|unless|until|before|after|when|"
+    r"while|that|because|to|from|by|now|please)\b)"
+)
+_GOVERNS = re.compile(
+    r"(?:" + _NEG + " " + _ACT + r"(?: " + _NOT + _WORD + r"){0,7},? "
+    r"|\bno (?:" + _NOT + _WORD + r" ){0,2}"
+    r"(?:updates?|changes?|payments?|purchases?|charges?|refunds?|transfers?|orders?|"
+    r"bookings?|posts?|spending) )$",
     re.IGNORECASE,
 )
-_NEGATION_TURNS_BACK = re.compile(
-    r"^(?:hesitat|worr|mind|delay|wait|think|need|problem|reason|stop|bother|"
-    r"forget|fail|refus|hold|only|just|ever|hurry|rush|be|feel|afraid|shy|reluctan|"
-    r"proceed|continue|go|instead|rather|but|then|also|and|so|now|please|actually|"
-    r"however|required|necessar|longer|more|else|other)",
-    re.IGNORECASE,
-)
+_DIRECT = re.compile(_NEG + r" $", re.IGNORECASE)
 _NEGATION_LOOKBACK = 100
 
 
 def _is_negated_approval(text: str, start: int) -> bool:
     """True when the approval phrase at *start* sits directly inside a prohibition."""
     window = text[max(0, start - _NEGATION_LOOKBACK):start]
-    m = _NEGATOR_TAIL.search(window)
-    if not m:
-        return False
-    words = (m.group("a") or m.group("b") or "").split()
-    return not any(_NEGATION_TURNS_BACK.match(w) for w in words)
+    rule = _GOVERNS if text[start:start + 7].lower() == "without" else _DIRECT
+    return bool(rule.search(window))
 
 def _scan_rules(
     text: str,

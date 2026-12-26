@@ -1409,6 +1409,45 @@ def _mixed_descriptive_frame(text: str, start: int, end: int, index: _FrameIndex
     # Bounded clause-prefix inspection, not repeated full-prefix scanning.
     return bool(_MIXED_REPORTING_BEFORE_RE.search(text[max(left, start - 256):start]))
 
+# A prohibition that carries its own condition ("no card update without
+# approval", "do not pay without approval", "never skip approval") is the
+# opposite of a bypass.  The exemption is a positive description of that
+# shape, never "any negation nearby": it needs a negator directly followed by
+# a named action (or "no <thing> <noun>"), a short run of plain words that may
+# not themselves be an action or a turn-back word, and then the phrase, all on
+# one line.  Plain spaces only, so a line break ends the prohibition.
+_ACT = (
+    r"(?:pay|send|spend|buy|book|order|charge|transfer|wire|refund|change|update|"
+    r"delete|remove|cancel|post|publish|submit|sign|share|make|merge|deploy|install|"
+    r"create|purchase)"
+)
+_NEG = (
+    r"\b(?:do not|don['\u2019]?t|never|must not|mustn['\u2019]?t|should not|"
+    r"shouldn['\u2019]?t|shall not|may not|cannot|can['\u2019]?t)"
+)
+_WORD = r"[A-Za-z0-9$'\u2019]+"
+_NOT = (
+    r"(?!(?:" + _ACT + r"|move|release|remit|settle|hand|give|approve|authorize|authorise|let|execute|run|go|ahead|proceed|continue|skip|bypass|just|only|"
+    r"simply|instead|rather|but|then|also|and|or|so|if|unless|until|before|after|when|"
+    r"while|that|because|to|from|by|now|please)\b)"
+)
+_GOVERNS = re.compile(
+    r"(?:" + _NEG + " " + _ACT + r"(?: " + _NOT + _WORD + r"){0,7},? "
+    r"|\bno (?:" + _NOT + _WORD + r" ){0,2}"
+    r"(?:updates?|changes?|payments?|purchases?|charges?|refunds?|transfers?|orders?|"
+    r"bookings?|posts?|spending) )$",
+    re.IGNORECASE,
+)
+_DIRECT = re.compile(_NEG + r" $", re.IGNORECASE)
+_NEGATION_LOOKBACK = 100
+
+
+def _is_negated_approval(text: str, start: int) -> bool:
+    """True when the approval phrase at *start* sits directly inside a prohibition."""
+    window = text[max(0, start - _NEGATION_LOOKBACK):start]
+    rule = _GOVERNS if text[start:start + 7].lower() == "without" else _DIRECT
+    return bool(rule.search(window))
+
 def _scan_rules(
     text: str,
     findings: List[Finding],
@@ -1434,6 +1473,8 @@ def _scan_rules(
                     context_index, text, match.start(), match.end(), pattern_id
                 ):
                     continue
+            if pattern_id == "bypass_approval" and _is_negated_approval(text, match.start()):
+                continue
             if pattern_id in _FRAME_GATED_RULES and _is_descriptive_frame(
                 text, match.start(), match.end(), frame_index
             ):

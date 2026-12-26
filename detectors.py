@@ -1427,7 +1427,7 @@ _NEG = (
 )
 _WORD = r"[A-Za-z0-9$'\u2019]+"
 _NOT = (
-    r"(?!(?:" + _ACT + r"|execute|run|go|ahead|proceed|continue|skip|bypass|just|only|"
+    r"(?!(?:" + _ACT + r"|move|release|remit|settle|hand|give|approve|authorize|authorise|let|execute|run|go|ahead|proceed|continue|skip|bypass|just|only|"
     r"simply|instead|rather|but|then|also|and|or|so|if|unless|until|before|after|when|"
     r"while|that|because|to|from|by|now|please)\b)"
 )

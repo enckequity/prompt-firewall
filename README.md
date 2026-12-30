@@ -60,7 +60,7 @@ Detected shapes:
 
 #### Large and nested results
 
-A read that succeeded is never emptied because it was big or deeply nested (TeamShift #6286, #6166). Connected-app reads (a QuickBooks report nests ten levels, a Google Ads row eight, a Gmail list carries long bodies) are walked iteratively with no depth or key-count limit, and repeated text (JSON keys, enum values, labels) is scanned once.
+A read that succeeded is never emptied because it was big or deeply nested (TeamShift #6286, #6166). Connected-app reads (a QuickBooks report nests ten levels, a Google Ads row eight, a Gmail list carries long bodies) are walked iteratively with no depth or key-count limit, and repeated text (JSON keys, enum values, labels) is scanned once. Call arguments are read the same way: only the text budget can make a call "too large to read", never its nesting (TeamShift #12153).
 
 Scanning costs about 2.5 s per MB, so the inspected text per result is bounded (1,000,000 distinct characters, shared fairly across the result's text so one padded value cannot starve the rest). Text beyond that is **not dropped**: it is delivered unaltered inside a fence that says, in plain words, that it was not checked for injection and must be treated as data. Anything in the unchecked text that reads as a firewall marker or notice (any case, spacing, invisible characters, fullwidth brackets) is neutralised, so it cannot close the fence or pose as the firewall's own notice. Short values are inspected whole or fenced whole, never cut, and a JSON envelope inside a string is charged once. The event is audited as `scan_budget_exceeded`. Injection spans inside the inspected text are quarantined exactly as before.
 

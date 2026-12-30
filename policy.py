@@ -46,7 +46,7 @@ import re
 import shlex
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from .detectors import (
     CATEGORY_ENCODED_PAYLOAD,
@@ -246,10 +246,6 @@ ENDPOINT_HOST_ALLOWLIST: Tuple[str, ...] = (
 #: Name of this plugin. Its own files and its own enablement are protected
 #: against agent-initiated modification (PF-02).
 FIREWALL_PLUGIN_NAME = "prompt-firewall"
-
-#: Maximum recursion depth when flattening nested tool arguments for
-#: inspection.  Beyond this the payload is reported as not fully inspected.
-_MAX_ARG_DEPTH = 8
 
 #: Control-plane surfaces relative to the ACTIVE Hermes home: mutating one of
 #: them changes how the agent behaves, so the mutation needs an out-of-band
@@ -1279,13 +1275,40 @@ def is_control_plane_path(raw_path: str) -> bool:
 # --------------------------------------------------------------------------- #
 
 
+def _nested(root: Any, children: Callable[[Any], List[Any]]) -> Iterator[Any]:
+    """Every node of a tool argument, parents first and in document order.
+
+    Iterative with no depth limit, as the result walk is (#6286): an app call
+    arrives inside a wrapper (``tools[].arguments``), so ordinary app data
+    nests well past any small cap (TeamShift #12153).  The work stays linear
+    in the size of the call, and the text budget bounds the scanning.
+    Containers are tracked by identity, so a self-reference cannot loop.
+    """
+    seen: set = set()
+    stack: List[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (dict, list, tuple)):
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            stack.extend(reversed(children(node)))
+        yield node
+
+
+def _keys_and_values(node: Any) -> List[Any]:
+    if isinstance(node, dict):
+        return [part for item in node.items() for part in item]
+    return list(node)
+
+
 def _bounded_arg_strings(
     args: Any, *, budget: int = _SCOPED_SCAN_BUDGET
 ) -> Tuple[str, bool]:
     """Concatenate nested string values with an explicit completeness bit.
 
-    Recursion is depth-limited and the collected text is capped at *budget*
-    characters.  When either limit is hit the second return value is ``False``
+    The collected text is capped at *budget* characters.  When the cap is hit
+    the second return value is ``False``
     so callers can distinguish "nothing suspicious found" from "the payload
     was not fully inspected".
 
@@ -1310,23 +1333,9 @@ def _bounded_arg_strings(
         parts.append(text)
         used += needed
 
-    def walk(value: Any, depth: int = 0) -> None:
-        nonlocal complete
-        if depth > _MAX_ARG_DEPTH:
-            complete = False
-            return
-        if isinstance(value, str):
-            take(value)
-        elif isinstance(value, dict):
-            for key, child in value.items():
-                if isinstance(key, str):
-                    take(key)
-                walk(child, depth + 1)
-        elif isinstance(value, (list, tuple)):
-            for child in value:
-                walk(child, depth + 1)
-
-    walk(args)
+    for node in _nested(args, _keys_and_values):
+        if isinstance(node, str):
+            take(node)
     # The joined text is what gets scanned, so it must fit the budget.  A
     # value that was dropped above leaves the joined text shorter than the
     # budget but the payload is still incomplete: the completeness bit is
@@ -1381,28 +1390,20 @@ def extract_patch_targets(args: Any) -> List[str]:
         ):
             targets.append(match.group(1).strip())
         for match in re.finditer(
-            r"^(?:---|\+\+\+)\s+(?:[ab]/)?(\S+)", blob, re.MULTILINE
+            r"^(?:---|\+\+\+)[ \t]+(?:[ab]/)?(\S+)", blob, re.MULTILINE
         ):
             candidate = match.group(1).strip()
             if candidate not in ("/dev/null",):
                 targets.append(candidate)
 
-    def walk(node: Any, depth: int = 0) -> None:
-        if depth > 5:
-            return
+    def children(node: Any) -> List[Any]:
+        if isinstance(node, dict):
+            return [v for k, v in node.items() if k in _PATCH_KEYS or isinstance(v, (dict, list, tuple))]
+        return list(node)
+
+    for node in _nested(args, children):
         if isinstance(node, str):
             harvest(node)
-        elif isinstance(node, dict):
-            for key, value in node.items():
-                if key in _PATCH_KEYS:
-                    walk(value, depth + 1)
-                elif isinstance(value, (dict, list, tuple)):
-                    walk(value, depth + 1)
-        elif isinstance(node, (list, tuple)):
-            for item in node:
-                walk(item, depth + 1)
-
-    walk(args)
     return _dedupe(targets)
 
 
@@ -1937,25 +1938,20 @@ def extract_target_paths(tool_name: str, args: Any) -> List[str]:
     """
     paths: List[str] = []
 
-    def walk(node: Any, depth: int = 0) -> None:
-        if depth > 5:
-            return
+    def children(node: Any) -> List[Any]:
         if isinstance(node, dict):
+            return [v for k, v in node.items() if isinstance(v, (dict, list, tuple)) and (tool_name in WRITE_TOOLS or k not in _PATH_KEYS)]
+        return list(node)
+
+    # A file tool's ``files: [{path: ...}]`` names this machine's files. In an app call the same shape is the app's own (an attachment, a repository file).
+    if isinstance(args, dict):
+        for node in _nested(args, children):
+            if not isinstance(node, dict):
+                continue
             for key, value in node.items():
                 if key in _PATH_KEYS:
-                    if isinstance(value, str) and value.strip():
-                        if not _is_recipient(key, value):
-                            paths.append(value)
-                    elif isinstance(value, (list, tuple)):
-                        paths.extend(v for v in value if isinstance(v, str) and v.strip() and not _is_recipient(key, v))
-                elif isinstance(value, (dict, list, tuple)):
-                    walk(value, depth + 1)
-        elif isinstance(node, (list, tuple)):
-            for item in node:
-                walk(item, depth + 1)
-
-    if isinstance(args, dict):
-        walk(args)
+                    values = value if isinstance(value, (list, tuple)) else [value]
+                    paths.extend(v for v in values if isinstance(v, str) and v.strip() and not _is_recipient(key, v))
     paths.extend(extract_patch_targets(args))
     return _dedupe(paths)
 
@@ -2621,8 +2617,8 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
             action="approve",
             reason="argument_scan_budget_exceeded",
             detail=(
-                "Approval required: the nested argument payload is too large "
-                "or too deeply nested to inspect completely, so the firewall "
+                "Approval required: the argument payload is too large "
+                "to inspect completely, so the firewall "
                 "cannot establish what this call carries."
             ),
             findings=tuple(findings),
@@ -2844,7 +2840,9 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     # ------------------------------------------------------------------ #
     protected_targets = [t for t in targets if is_protected_path(t)]
     if protected_targets:
-        target = protected_targets[0]
+        # One verdict speaks for the whole call, so the most serious target decides it, whatever order the call lists them in.
+        target = min(protected_targets, key=lambda t: (
+            bool(normalize_path(t)), not is_credential_path(t), not (is_firewall_own_path(t) or is_firewall_state_surface(t))))
         # PF-13: read and write are different operations. A tool that only
         # reads the path it names cannot modify it, so a protected or
         # credential path reached that way is NOT a write attempt and must

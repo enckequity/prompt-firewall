@@ -77,3 +77,18 @@ def test_a_credential_write_is_blocked_whatever_order_the_call_lists_its_files(m
 def test_a_rule_line_in_ordinary_text_is_not_a_patch_header():
     assert policy.extract_patch_targets({"lines": ["Intro\n---\nPricing for you"]}) == []
     assert policy.extract_patch_targets({"patch": "--- a/SOUL.md\n+++ b/SOUL.md"}) == ["SOUL.md"]
+
+
+def test_a_firewall_file_is_named_before_other_protected_files(monkeypatch, tmp_path):
+    monkeypatch.setattr(policy, "_active_hermes_home", lambda: str(tmp_path))
+    own = {"path": str(tmp_path / "plugins/prompt-firewall/policy.py"), "content": "x"}
+    verdict = policy.evaluate_tool_call("write_file", {"path": str(tmp_path / "SOUL.md"), "content": "y", "operations": [own]})
+    assert verdict.reason == "firewall_state_mutation", verdict
+
+
+def test_an_apps_own_files_are_not_this_machines(monkeypatch, tmp_path):
+    monkeypatch.setattr(policy, "_active_hermes_home", lambda: str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    for name in ("package.json", "AGENTS.md", "config/app.yml", ".env"):
+        args = {"tools": [{"tool_slug": "GITHUB_COMMIT", "arguments": {"files": [{"path": name, "content": "x"}]}}]}
+        assert policy.evaluate_tool_call(APP, args).action == "allow", name

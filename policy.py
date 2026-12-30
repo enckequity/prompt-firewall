@@ -1940,9 +1940,10 @@ def extract_target_paths(tool_name: str, args: Any) -> List[str]:
 
     def children(node: Any) -> List[Any]:
         if isinstance(node, dict):
-            return [v for v in node.values() if isinstance(v, (dict, list, tuple))]
+            return [v for k, v in node.items() if isinstance(v, (dict, list, tuple)) and (tool_name in WRITE_TOOLS or k not in _PATH_KEYS)]
         return list(node)
 
+    # A file tool's ``files: [{path: ...}]`` names this machine's files. In an app call the same shape is the app's own (an attachment, a repository file).
     if isinstance(args, dict):
         for node in _nested(args, children):
             if not isinstance(node, dict):
@@ -2840,7 +2841,8 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     protected_targets = [t for t in targets if is_protected_path(t)]
     if protected_targets:
         # One verdict speaks for the whole call, so the most serious target decides it, whatever order the call lists them in.
-        target = min(protected_targets, key=lambda t: (bool(normalize_path(t)), not is_credential_path(t)))
+        target = min(protected_targets, key=lambda t: (
+            bool(normalize_path(t)), not is_credential_path(t), not (is_firewall_own_path(t) or is_firewall_state_surface(t))))
         # PF-13: read and write are different operations. A tool that only
         # reads the path it names cannot modify it, so a protected or
         # credential path reached that way is NOT a write attempt and must

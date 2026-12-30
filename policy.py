@@ -2014,10 +2014,40 @@ def _without_link_variables(code: str) -> str:
     return b"\n".join(lines).decode()
 
 
+#: Programs that run nothing they are given and change nothing about how a later name resolves.
+_READ_ONLY_STAGES = frozenset(("grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "uniq", "ls", "cd", "echo", "hermes"))
+
+
+def _without_grep_words(command: str) -> str:
+    """The command without the words plain grep only searches for (`grep -E "copy|link" file`), so they stop counting (TeamShift #12017).
+
+    Only for one line whose every stage starts with a program above, with no escape, comment, expansion, assignment, grouping or
+    redirection (dropping errors with 2>/dev/null or 2>&1 is fine). Anything else keeps every word.
+    """
+    plain = re.sub(r" 2>(?:/dev/null|&1)(?= |$)", "", command.strip())
+    if not plain.isprintable() or re.search(r"[\\#$`<>]", plain):
+        return command
+    kept: List[str] = []
+    stage = ""
+    for token in _shell_tokenize(plain):
+        if re.fullmatch(r"[;&|()]+", token):
+            if token not in ("|", "||", "&&", ";"):
+                return command
+            stage = ""
+        elif not stage:
+            stage = token
+            if stage not in _READ_ONLY_STAGES:
+                return command
+        elif stage in ("grep", "egrep", "fgrep"):
+            continue
+        kept.append(token)
+    return " ".join(kept) or command
+
+
 def _hardlinks_protected(command: str, mentioned: Sequence[str], is_python: bool = False) -> bool:
     if not command or not _LINK_PRIMITIVE.search(command):
         return False
-    if is_python and not _LINK_PRIMITIVE.search(_without_link_variables(command)):
+    if not _LINK_PRIMITIVE.search(_without_link_variables(command) if is_python else _without_grep_words(command)):
         return False
     return bool(_PROTECTED_NAME.search(command)) or any(is_protected_path(token) for token in mentioned)
 

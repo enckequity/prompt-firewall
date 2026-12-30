@@ -232,7 +232,7 @@ def test_python_source_is_not_hidden_by_another_field():
 
 def test_words_grep_only_searches_for_are_not_a_link():
     for command in ('grep -n -iE "approval|kill|link" config.yaml', 'hermes kanban --help | grep -iE "create|link|archive"; cat config.yaml',
-                    "cat config.yaml | grep -oE '(button|textbox|link)' | grep -vE 'generic'"):
+                    "cat config.yaml 2>/dev/null | grep -oE '(button|textbox|link)' | grep -vE 'generic'"):
         assert policy.evaluate_tool_call("terminal", {"command": command}).action == "allow", command
 
 
@@ -241,5 +241,9 @@ def test_grep_never_hides_a_real_link():
     for command in (f"grep x f; {link}", f"grep x f\n{link}", f"grep x f && {link}", f"grep x f | {link}", f"grep x f & {link}",
                     f"grep x <({link})", f'grep "$({link})" f', f"grep `{link}` f", f"grep x # '\n{link} #'", f"grep x f \\\n; {link}",
                     f"grep(){{ command \"$@\"; }}; grep {link}", f"grep -q x ln; $_ config.yaml out", f"./grep {link}",
-                    f"sudo {link} | grep x", f"xargs grep x; {link}", f"grep x <<E | sh\n{link}\nE", f"grep x f ;{link}", f"rg --pre {link}"):
+                    f"sudo {link} | grep x", f"xargs grep x; {link}", f"grep x <<E | sh\n{link}\nE", f"grep x f ;{link}", f"rg --pre {link}",
+                    f"grep x f # note \\\n{link}", f">grep {link}", f"grep $'\\'' f & {link} #'", f"a=(grep {link}); \"${{a[@]:1}}\"",
+                    f"hash -p /usr/bin/env grep; grep {link}", f"PATH=/tmp/x; grep {link}", f"PATH=/tmp/x grep {link}",
+                    f"trap '$BASH_COMMAND' DEBUG; grep {link}", f"enable -f x grep; grep {link}", f"grep x f\r\n{link}", f"{{ grep x f; {link}; }}",
+                    f"grep x f |& {link}", f"echo '{link}' | sh", f"echo '{link}' | grep x | sh"):
         assert policy.evaluate_tool_call("terminal", {"command": command}).needs_approval, command

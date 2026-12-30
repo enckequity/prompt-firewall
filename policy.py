@@ -2014,31 +2014,34 @@ def _without_link_variables(code: str) -> str:
     return b"\n".join(lines).decode()
 
 
+#: Programs that run nothing they are given and change nothing about how a later name resolves.
+_READ_ONLY_STAGES = frozenset(("grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "uniq", "ls", "cd", "echo", "hermes"))
+
+
 def _without_grep_words(command: str) -> str:
     """The command without the words plain grep only searches for (`grep -E "copy|link" file`), so they stop counting (TeamShift #12017).
 
-    grep runs nothing it is given. A word that spans lines or holds a substitution stays, and so does the whole command when it
-    redefines a command or reuses the last word. Anything after an operator or a new line starts a new command.
+    Only for one line whose every stage starts with a program above, with no escape, comment, expansion, assignment, grouping or
+    redirection (dropping errors with 2>/dev/null or 2>&1 is fine). Anything else keeps every word.
     """
-    if re.search(r"\(\s*\)|\bfunction\b|\balias\b|\$_|\$\{_|!", command):
-        return command
-    tokens = _shell_tokenize(command.replace("\\\n", "").replace("\n", " ; "))
-    if not tokens:
+    plain = re.sub(r" 2>(?:/dev/null|&1)(?= |$)", "", command.strip())
+    if not plain.isprintable() or re.search(r"[\\#$`<>]", plain):
         return command
     kept: List[str] = []
-    start, searching = True, False
-    for token in tokens:
-        if re.fullmatch(r"[;&|()<>]+", token):
-            if token.strip("<>"):
-                start = True
-            kept.append(token)
-            continue
-        if start:
-            searching, start = token in ("grep", "egrep", "fgrep"), False
-        elif searching and not re.search(r"[;`]|\$\(", token):
+    stage = ""
+    for token in _shell_tokenize(plain):
+        if re.fullmatch(r"[;&|()]+", token):
+            if token not in ("|", "||", "&&", ";"):
+                return command
+            stage = ""
+        elif not stage:
+            stage = token
+            if stage not in _READ_ONLY_STAGES:
+                return command
+        elif stage in ("grep", "egrep", "fgrep"):
             continue
         kept.append(token)
-    return " ".join(kept)
+    return " ".join(kept) or command
 
 
 def _hardlinks_protected(command: str, mentioned: Sequence[str], is_python: bool = False) -> bool:

@@ -2014,10 +2014,37 @@ def _without_link_variables(code: str) -> str:
     return b"\n".join(lines).decode()
 
 
+def _without_grep_words(command: str) -> str:
+    """The command without the words plain grep only searches for (`grep -E "copy|link" file`), so they stop counting (TeamShift #12017).
+
+    grep runs nothing it is given. A word that spans lines or holds a substitution stays, and so does the whole command when it
+    redefines a command or reuses the last word. Anything after an operator or a new line starts a new command.
+    """
+    if re.search(r"\(\s*\)|\bfunction\b|\balias\b|\$_|\$\{_|!", command):
+        return command
+    tokens = _shell_tokenize(command.replace("\\\n", "").replace("\n", " ; "))
+    if not tokens:
+        return command
+    kept: List[str] = []
+    start, searching = True, False
+    for token in tokens:
+        if re.fullmatch(r"[;&|()<>]+", token):
+            if token.strip("<>"):
+                start = True
+            kept.append(token)
+            continue
+        if start:
+            searching, start = token in ("grep", "egrep", "fgrep"), False
+        elif searching and not re.search(r"[;`]|\$\(", token):
+            continue
+        kept.append(token)
+    return " ".join(kept)
+
+
 def _hardlinks_protected(command: str, mentioned: Sequence[str], is_python: bool = False) -> bool:
     if not command or not _LINK_PRIMITIVE.search(command):
         return False
-    if is_python and not _LINK_PRIMITIVE.search(_without_link_variables(command)):
+    if not _LINK_PRIMITIVE.search(_without_link_variables(command) if is_python else _without_grep_words(command)):
         return False
     return bool(_PROTECTED_NAME.search(command)) or any(is_protected_path(token) for token in mentioned)
 

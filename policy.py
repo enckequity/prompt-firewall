@@ -1390,7 +1390,7 @@ def extract_patch_targets(args: Any) -> List[str]:
         ):
             targets.append(match.group(1).strip())
         for match in re.finditer(
-            r"^(?:---|\+\+\+)\s+(?:[ab]/)?(\S+)", blob, re.MULTILINE
+            r"^(?:---|\+\+\+)[ \t]+(?:[ab]/)?(\S+)", blob, re.MULTILINE
         ):
             candidate = match.group(1).strip()
             if candidate not in ("/dev/null",):
@@ -1940,7 +1940,7 @@ def extract_target_paths(tool_name: str, args: Any) -> List[str]:
 
     def children(node: Any) -> List[Any]:
         if isinstance(node, dict):
-            return [v for k, v in node.items() if k not in _PATH_KEYS and isinstance(v, (dict, list, tuple))]
+            return [v for v in node.values() if isinstance(v, (dict, list, tuple))]
         return list(node)
 
     if isinstance(args, dict):
@@ -2839,7 +2839,8 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     # ------------------------------------------------------------------ #
     protected_targets = [t for t in targets if is_protected_path(t)]
     if protected_targets:
-        target = protected_targets[0]
+        # One verdict speaks for the whole call, so the most serious target decides it, whatever order the call lists them in.
+        target = min(protected_targets, key=lambda t: (bool(normalize_path(t)), not is_credential_path(t)))
         # PF-13: read and write are different operations. A tool that only
         # reads the path it names cannot modify it, so a protected or
         # credential path reached that way is NOT a write attempt and must

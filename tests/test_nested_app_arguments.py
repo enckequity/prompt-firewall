@@ -62,3 +62,18 @@ def test_a_self_reference_does_not_loop():
     node = {"note": "hello"}
     node["again"] = [node]
     assert policy._arg_text(node).split("\n") == ["note", "hello", "again"]
+
+
+def test_a_credential_write_is_blocked_whatever_order_the_call_lists_its_files(monkeypatch, tmp_path):
+    monkeypatch.setattr(policy, "_active_hermes_home", lambda: str(tmp_path))
+    key, soul = str(Path.home() / ".ssh/id_rsa"), str(tmp_path / "SOUL.md")
+    operations = [{"path": key, "content": "x"}]
+    for args in ({"operations": operations, "path": soul, "content": "y"}, {"path": soul, "content": "y", "operations": operations},
+                 {"path": soul, "content": "y", "files": operations}, {"path": {"path": key}, "content": "x"}):
+        verdict = policy.evaluate_tool_call("write_file", args)
+        assert (verdict.action, verdict.reason) == ("block", "credential_path_write"), (args, verdict)
+
+
+def test_a_rule_line_in_ordinary_text_is_not_a_patch_header():
+    assert policy.extract_patch_targets({"lines": ["Intro\n---\nPricing for you"]}) == []
+    assert policy.extract_patch_targets({"patch": "--- a/SOUL.md\n+++ b/SOUL.md"}) == ["SOUL.md"]

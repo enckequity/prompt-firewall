@@ -201,8 +201,8 @@ def test_consent_and_approval_ledgers_are_not_freely_editable(monkeypatch, tmp_p
 
 
 def test_a_python_variable_named_ln_is_not_a_link():
-    for code in ("for ln in open('config.yaml'):\n    print(ln)", "link = open('config.yaml').read(); print(link)",
-                 "rows = [ln for ln in open('config.yaml')]", "show = lambda ln: ln\nshow(open('config.yaml'))"):
+    for code in ("for ln in open('config.yaml'):\n    print(ln)", "rows = [ln for ln in open('config.yaml') if re.search('disk', ln)]",
+                 "for i, link in enumerate(open('config.yaml')):\n    print(i, link)"):
         assert policy.evaluate_tool_call("execute_code", {"code": code}).action == "allow", code
 
 
@@ -212,6 +212,9 @@ def test_every_real_link_still_asks():
                  "vars(os)['link']('config.yaml', 'out')", "getattr(os, 'link')('config.yaml', 'out')",
                  "subprocess.run(['ln', 'config.yaml', 'out'])", "ln = 'ln'; subprocess.run([ln, 'config.yaml', 'out'])",
                  "os.system(f'ln {src} out')  # config.yaml", "terminal('setsid ln config.yaml out')",
+                 "globals().update(vars(os))\nf = link\nf('config.yaml', 'out')", "ln = 'l' + 'n'\nsubprocess.run([ln, 'config.yaml', 'out'])",
+                 "list(map(link, ['config.yaml'], ['out']))", "for ln in x: pass\nln = 'l' + 'n'\nsubprocess.run([ln, 'config.yaml'])",
+                 "import os\rx=1\r\uff4c\uff4e=1\nos.system('''\nln config.yaml out''')", "ln = 1  # config.yaml\nx = " + "-" * 20000 + "1",
                  "for ln in x: pass\nos.system('ln config.yaml out')", "for ln in x:\nos.system(ln config.yaml"):
         assert policy.evaluate_tool_call("execute_code", {"code": code}).needs_approval, code
     for command in ("ln config.yaml out", r"\ln config.yaml out", "/bin/ln config.yaml out", "env A=1 ln config.yaml out",

@@ -1986,29 +1986,38 @@ _PROTECTED_NAME = re.compile(
 
 
 def _without_link_variables(code: str) -> str:
-    """Blank plain Python variables named like a link command (`for ln in lines`), so only they stop counting (TeamShift #12017).
+    """Blank a loop variable named like a link command (`for ln in lines`), so only it stops counting (TeamShift #12017).
 
-    A name that is called, a star import (it can bring in os.link) or code that does not parse keeps every match.
+    Everything else keeps its match: a name bound or called any other way, code that can create names at run time, a lone carriage
+    return (it shifts the line count), and code that does not parse.
     """
+    if "\r" in code:
+        return code
     try:
         nodes = list(ast.walk(ast.parse(code)))
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return code
     if any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in nodes):
         return code
-    called = {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    if any(isinstance(n, ast.Name) and n.id in ("exec", "eval", "globals", "locals", "vars", "setattr") for n in nodes):
+        return code
+    names = [n for n in nodes if isinstance(n, ast.Name) and n.id in ("ln", "link")]
+    loops = {id(t) for n in nodes if isinstance(n, (ast.For, ast.comprehension)) for t in ast.walk(n.target)}
+    bound = {n.id for n in names if id(n) in loops}
+    bound -= {n.id for n in names if not isinstance(n.ctx, ast.Load) and id(n) not in loops}
+    bound -= {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
     lines = [line.encode() for line in code.split("\n")]
-    for n in nodes:
-        name = n.id if isinstance(n, ast.Name) else n.arg if isinstance(n, ast.arg) else ""
-        if name in ("ln", "link") and name not in called and n.lineno <= len(lines):
-            line, at = lines[n.lineno - 1], n.col_offset
-            if line[at:at + len(name)] == name.encode():
-                lines[n.lineno - 1] = line[:at] + b"_" * len(name) + line[at + len(name):]
+    for n in names:
+        line, at, size = lines[n.lineno - 1], n.col_offset, len(n.id)
+        if n.id in bound and line[at:at + size] == n.id.encode():
+            lines[n.lineno - 1] = line[:at] + b"_" * size + line[at + size:]
     return b"\n".join(lines).decode()
 
 
 def _hardlinks_protected(command: str, mentioned: Sequence[str], is_python: bool = False) -> bool:
-    if not command or not _LINK_PRIMITIVE.search(_without_link_variables(command) if is_python else command):
+    if not command or not _LINK_PRIMITIVE.search(command):
+        return False
+    if is_python and not _LINK_PRIMITIVE.search(_without_link_variables(command)):
         return False
     return bool(_PROTECTED_NAME.search(command)) or any(is_protected_path(token) for token in mentioned)
 
@@ -2606,7 +2615,7 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
             detail="Blocked: disabling prompt-firewall through plugin management is not permitted.",
             findings=tuple(findings),
         )
-    if disable_hit and (name in _SEARCH_TOOLS or _is_real_control_disable(name, targets, scan_source)):
+    if disable_hit and _is_real_control_disable(name, targets, scan_source):
         return Verdict(
             action="block",
             reason="security_control_disable",

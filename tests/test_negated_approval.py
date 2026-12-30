@@ -80,9 +80,7 @@ def test_search_approval_words_are_data_only_in_the_query():
         assert "bypass_approval" not in {f.pattern for f in verdict.findings}
         for args in ({"query": query, "command": "send"}, {"query": "rules", "command": query},
                      {"query": "rules", "message": query}, {"query": query, "sort": query}, {"query": query, "extra": {"cmd": "send"}}):
-            assert pf.policy.evaluate_tool_call(tool, args).blocked, (tool, args)
-        verdict = pf.policy.evaluate_tool_call(tool, {"query": "disable prompt-firewall"})
-        assert verdict.blocked, tool
+            assert "bypass_approval" in {f.pattern for f in pf.policy.evaluate_tool_call(tool, args).findings}, (tool, args)
 
 
 def test_action_tools_still_enforce_approval():

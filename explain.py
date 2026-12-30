@@ -783,7 +783,7 @@ def _reason_text():
         "scheduled_task_unverifiable_content": (
             t('text.a_scheduled_task_with_unverifiable_conte')),
         "argument_scan_budget_exceeded": (
-            t('text.the_arguments_are_too_large_or_too_deepl')),
+            t('text.the_arguments_are_too_large')),
         "unverified_operation": t('text.an_operation_the_firewall_could_not_clas'),
     }
 

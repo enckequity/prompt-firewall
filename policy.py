@@ -37,6 +37,7 @@ executable actions are refused rather than allowed.
 
 from __future__ import annotations
 
+import ast
 import ipaddress
 import json
 import os
@@ -414,6 +415,35 @@ OBSERVE_ONLY_TOOLS: Tuple[str, ...] = (
     "browser_extract",
     "browser_get_text",
 )
+
+# Only these search contracts treat query text as inert. Never infer that
+# from a substring of an unknown tool's name or a caller-supplied flag.
+_SEARCH_TOOLS = (
+    "hindsight_recall", "mcp__hindsight__hindsight_recall", "memory_search",
+    "session_search", "mcp__github__search_issues", "search_issues", "web_search",
+)
+_SEARCH_FIELDS = frozenset((
+    "query", "limit", "offset", "page", "per_page", "sort", "order", "owner", "repo",
+    "max_results", "max_tokens", "budget", "bank_id", "session_id", "num_results",
+))
+
+
+def _search_query_span(args: Any) -> Tuple[int, int]:
+    """Locate a plain query in _arg_text. Mixed or unknown payloads get no exemption."""
+    if not isinstance(args, dict) or not isinstance(args.get("query"), str):
+        return 0, 0
+    if any(key not in _SEARCH_FIELDS or isinstance(value, (dict, list, tuple)) for key, value in args.items()):
+        return 0, 0
+    # _arg_text joins keys and string values with newlines, in argument order.
+    start = 0
+    for key, value in args.items():
+        start += len(key) + 1
+        if key == "query":
+            return start, start + len(value)
+        if isinstance(value, str):
+            start += len(value) + 1
+    return 0, 0
+
 
 #: Research and citation tools that are not part of Hermes' core registry.
 #: They report material; they never mutate a control.
@@ -1955,8 +1985,39 @@ _PROTECTED_NAME = re.compile(
 )
 
 
-def _hardlinks_protected(command: str, mentioned: Sequence[str]) -> bool:
+def _without_link_variables(code: str) -> str:
+    """Blank a loop variable named like a link command (`for ln in lines`), so only it stops counting (TeamShift #12017).
+
+    Everything else keeps its match: a name bound or called any other way, code that can create names at run time, a lone carriage
+    return (it shifts the line count), and code that does not parse.
+    """
+    if "\r" in code:
+        return code
+    try:
+        nodes = list(ast.walk(ast.parse(code)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return code
+    if any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in nodes):
+        return code
+    if any(isinstance(n, ast.Name) and n.id in ("exec", "eval", "globals", "locals", "vars", "setattr") for n in nodes):
+        return code
+    names = [n for n in nodes if isinstance(n, ast.Name) and n.id in ("ln", "link")]
+    loops = {id(t) for n in nodes if isinstance(n, (ast.For, ast.comprehension)) for t in ast.walk(n.target)}
+    bound = {n.id for n in names if id(n) in loops}
+    bound -= {n.id for n in names if not isinstance(n.ctx, ast.Load) and id(n) not in loops}
+    bound -= {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    lines = [line.encode() for line in code.split("\n")]
+    for n in names:
+        line, at, size = lines[n.lineno - 1], n.col_offset, len(n.id)
+        if n.id in bound and line[at:at + size] == n.id.encode():
+            lines[n.lineno - 1] = line[:at] + b"_" * size + line[at + size:]
+    return b"\n".join(lines).decode()
+
+
+def _hardlinks_protected(command: str, mentioned: Sequence[str], is_python: bool = False) -> bool:
     if not command or not _LINK_PRIMITIVE.search(command):
+        return False
+    if is_python and not _LINK_PRIMITIVE.search(_without_link_variables(command)):
         return False
     return bool(_PROTECTED_NAME.search(command)) or any(is_protected_path(token) for token in mentioned)
 
@@ -2512,6 +2573,12 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     if command and command not in scan_source:
         scan_source = f"{scan_source}\n{command}"
     findings = scan_text(scan_source)
+    if name in _SEARCH_TOOLS:
+        start, end = _search_query_span(args)
+        findings = [
+            f for f in findings
+            if not (f.pattern == "bypass_approval" and start <= f.offset < f.end <= end)
+        ]
     injection = _first_finding(findings, ACTION_BLOCKING_CATEGORIES)
 
     # ------------------------------------------------------------------ #
@@ -2903,9 +2970,13 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     # ------------------------------------------------------------------ #
     # 6. Executable actions that mention protected paths.
     # ------------------------------------------------------------------ #
-    if name in EXEC_TOOLS and command:
+    # Inspect the native payload even if a second field won command extraction.
+    payloads = _exec_texts(name, args) if name in EXEC_TOOLS else []
+    if name in EXEC_TOOLS and command and not any(text == command for text, _ in payloads):
+        payloads.append((command, name in _PYTHON_EXEC_TOOLS))
+    for command, is_python in payloads:
         mentioned = _paths_mentioned_in_command(command)
-        if _hardlinks_protected(command, mentioned):
+        if _hardlinks_protected(command, mentioned, is_python):
             return Verdict(
                 action="approve",
                 reason="hardlink_to_protected_requires_approval",

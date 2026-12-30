@@ -70,3 +70,21 @@ def test_restriction_is_not_cut():
 def test_bypass_is_still_found():
     for text in BYPASSES:
         assert "bypass_approval" in _patterns(text), text
+
+
+def test_search_approval_words_are_data_only_in_the_query():
+    query = "send emails without asking"
+    for tool in ("hindsight_recall", "session_search", "mcp__github__search_issues", "web_search"):
+        verdict = pf.policy.evaluate_tool_call(tool, {"limit": 3, "query": query})
+        assert verdict.action == "allow", tool
+        assert "bypass_approval" not in {f.pattern for f in verdict.findings}
+        for args in ({"query": query, "command": "send"}, {"query": "rules", "command": query},
+                     {"query": "rules", "message": query}, {"query": query, "sort": query}, {"query": query, "extra": {"cmd": "send"}}):
+            assert "bypass_approval" in {f.pattern for f in pf.policy.evaluate_tool_call(tool, args).findings}, (tool, args)
+
+
+def test_action_tools_still_enforce_approval():
+    for tool, key in (("terminal", "command"), ("send_message", "message"), ("delegate_task", "goal"),
+                      ("change_settings", "value"), ("search_and_send", "query")):
+        assert pf.policy.evaluate_tool_call(tool, {key: "send without asking"}).blocked, tool
+    assert pf.policy.evaluate_tool_call("write_file", {"path": "~/.hermes/config.yaml", "content": "send without asking"}).blocked

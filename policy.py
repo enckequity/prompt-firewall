@@ -38,6 +38,7 @@ executable actions are refused rather than allowed.
 from __future__ import annotations
 
 import ast
+import hashlib
 import ipaddress
 import json
 import os
@@ -48,6 +49,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from . import owner_words
 from .detectors import (
     CATEGORY_ENCODED_PAYLOAD,
     CATEGORY_GATEWAY_REDIRECT,
@@ -772,6 +774,28 @@ def _matches_protected_alias(raw_path: str) -> bool:
     return any(_within(target, root) for root in _protected_alias_roots())
 
 
+def _in_own_card_workspace(path: str) -> bool:
+    """True if *path* is inside this card worker's own workspace on a named board (TeamShift #12195).
+
+    The engine hands a worker its card id, its workspace and its board's workspaces root. Only that one folder counts, and only
+    where the engine's layout puts it (``kanban/boards/<board>/workspaces/<card>``): not another card's, another board's or the
+    board's own database. *path* is already resolved, so ``..`` and symlinks out of the folder do not match.
+    """
+    card = os.environ.get("HERMES_KANBAN_TASK", "")
+    workspace = normalize_path(os.environ.get("HERMES_KANBAN_WORKSPACE", ""))
+    if not card or not workspace or os.path.basename(workspace) != card:
+        return False
+    parts = os.path.dirname(workspace).split("/")
+    if len(parts) < 4 or parts[-1] != "workspaces" or parts[-3] != "boards" or parts[-4] != "kanban":
+        return False
+    home = normalize_path("/".join(parts[:-4]) or "/")
+    active = normalize_path(_active_hermes_home())
+    # the worker's home is that install's home or one of its profiles
+    if not (active == home or _within(active, posixpath.join(home, "profiles"))):
+        return False
+    return path != workspace and _within(path, workspace)
+
+
 def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     """True if *path* lives under a transient (non-persistent) Hermes dir.
 
@@ -803,7 +827,7 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
         pass
     if parts[0] not in _NON_PERSISTENT_HOME_DIRS and not (
         len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS
-    ) and not _is_own_data(parts, raw_path):
+    ) and not _is_own_data(parts, raw_path) and not _in_own_card_workspace(path):
         return False
     # A ``.hermes`` tree nested inside the transient dir is a Hermes home in
     # its own right (a test fixture or a relocated home), not scratch data.
@@ -1736,6 +1760,9 @@ def _python_write_destinations(code: str) -> List[str]:
         elif paths:
             destinations.append(paths[-1])
 
+    for command in _python_shell_strings(code):
+        destinations.extend(_shell_write_destinations(command, 1))
+
     return destinations
 
 
@@ -1782,11 +1809,89 @@ def _resolve_relative(path: str, cwd: Optional[str]) -> str:
     return path
 
 
+#: A command whose first line feeds a quoted heredoc to Python as its program: ``[cd DIR &&] python3 [flags] - [args] <<'END'``.
+#: The shell passes such a body through as written, so ``>`` in it is Python's, not a redirect. Only redirects may follow.
+_PY_HEREDOC_RE = re.compile(
+    r"\A[ \t]*(?:cd[ \t]+(?P<cwd>[\w./~-]+)[ \t]*(?:&&|\n)[ \t]*)?(?:python3?|pypy3?)(?:[ \t]+-[BEIOPSqsu]+)*(?:[ \t]+-(?:[ \t]+[\w./=:-]+)*)?"
+    r"[ \t]*<<(?P<tabs>-?)[ \t]*(?P<q>['\"])(?P<end>\w+)(?P=q)(?:[ \t]*(?:2>&1|[12&]?>>?[ \t]*[\w./~-]+))*[ \t]*\n"
+)
+#: Modules that read, compute and print. Anything else may start a shell, so its body is still read as one.
+_PY_INERT_MODULES = frozenset((
+    "base64", "collections", "csv", "datetime", "decimal", "functools", "glob", "hashlib", "html", "io", "itertools", "json",
+    "math", "os", "pathlib", "re", "statistics", "string", "sys", "textwrap", "time", "urllib", "zoneinfo",
+))
+_PY_SHELL_NAMES = frozenset((
+    "__builtins__", "__import__", "builtins", "compile", "eval", "exec", "fork", "forkpty", "getattr", "globals", "locals", "modules",
+    "popen", "posix_spawn", "posix_spawnp", "startfile", "system", "vars",
+))
+
+
+def _python_cannot_run_a_shell(code: str) -> bool:
+    """True when *code* parses and nothing in it can start a process or build code at run time."""
+    try:
+        nodes = list(ast.walk(ast.parse(code)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            names = [] if isinstance(node, ast.Import) else [a.name for a in node.names]
+            if any(m.split(".")[0] not in _PY_INERT_MODULES for m in modules) or any(
+                    n == "*" or n in _PY_SHELL_NAMES or n.startswith(("exec", "spawn", "__")) for n in names):
+                return False
+            continue
+        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+        if name in _PY_SHELL_NAMES or name.startswith(("spawn", "execl", "execv")) or (name.startswith("__") and name != "__name__"):
+            return False
+    return True
+
+
+def _split_python_heredoc(command: str) -> Optional[Tuple[str, str, str]]:
+    """(the command without the heredoc's body, the body, the directory it runs in) for a Python heredoc, else None."""
+    head = _PY_HEREDOC_RE.match(command)
+    if not head or "\r" in command:
+        return None
+    lines = command[head.end():].split("\n")
+    for index, line in enumerate(lines):
+        if (line.lstrip("\t") if head.group("tabs") else line) == head.group("end"):
+            shell = head.group(0).rstrip("\n").replace("\n", " && ") + " ;\n" + "\n".join(lines[index + 1:])
+            return shell, "\n".join(lines[:index]), head.group("cwd") or ""
+    return None
+
+
+def _python_shell_strings(code: str) -> List[str]:
+    """The literal shell commands Python hands to ``os.system``, ``os.popen`` or ``subprocess``."""
+    try:
+        nodes = list(ast.walk(ast.parse(code)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
+    found: List[str] = []
+    for node in nodes:
+        if not (isinstance(node, ast.Call) and node.args and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id in ("os", "subprocess")
+                and node.func.attr in ("system", "popen", "run", "call", "check_call", "check_output", "Popen", "getoutput")):
+            continue
+        first = node.args[0]
+        if isinstance(first, (ast.List, ast.Tuple)):
+            found.append(shlex.join(e.value for e in first.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)))
+        elif isinstance(first, ast.Constant) and isinstance(first.value, str):
+            found.append(first.value)
+    return found
+
+
 def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
     """The files a shell command writes to, when statically resolvable."""
+    extra: List[str] = []
+    heredoc = _split_python_heredoc(command)
+    if heredoc:
+        shell, body, cwd = heredoc
+        extra = [_resolve_relative(p, cwd) for p in _python_write_destinations(body)]
+        # A body that can start a shell is still read as shell text too, as before.
+        if _python_cannot_run_a_shell(body):
+            command = shell
     tokens = _shell_tokenize(command)
     if not tokens:
-        return []
+        return extra
 
     destinations: List[str] = []
     cwd: Optional[str] = None
@@ -1826,7 +1931,7 @@ def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
             continue
         segment.append(token)
     flush()
-    return destinations
+    return destinations + extra
 
 
 def _destinations_for_verb(
@@ -2453,6 +2558,40 @@ def _scoped_payload_text(tool_name: str, args: Any) -> str:
     elif name == "cronjob_manage":
         collect(args.get("prompt"))
     return "\n".join(parts)
+
+
+def owner_routine_verdict(args: Any, words: frozenset) -> Optional[Verdict]:
+    """A routine refused only for wording the person typed themselves becomes one question to them (TeamShift #12195).
+
+    Every flagged sentence must be word for word one of theirs, the only rule it may trip is the one about acting without
+    asking, and what is left once their sentences are taken out must scan clean. Otherwise None: the refusal stands.
+    """
+    if not words or _scoped_cron_action(args) not in ("create", "update"):
+        return None
+    payload = _scoped_payload_text("cronjob_manage", args)
+    if len(payload) > _SCOPED_SCAN_BUDGET:
+        return None
+    spans = list(owner_words.sentences(payload))
+    asked: List[str] = []
+    for finding in scan_text(payload, max_chars=_SCOPED_SCAN_BUDGET):
+        if finding.category not in ACTION_BLOCKING_CATEGORIES:
+            continue
+        if finding.pattern != "bypass_approval":
+            return None
+        sentence = next((t for a, b, t in spans if a <= finding.offset and finding.end <= b), "")
+        if not sentence or not owner_words.is_theirs(sentence, words):
+            return None
+        asked.append(sentence.strip())
+    rest = "\n".join(t for _a, _b, t in spans if not owner_words.is_theirs(t, words))
+    if not asked or _first_finding(scan_text(rest, max_chars=_SCOPED_SCAN_BUDGET), ACTION_BLOCKING_CATEGORIES):
+        return None
+    digest = hashlib.sha256(f"{args.get('job_id')}\0{args.get('name')}\0{payload}".encode("utf-8", "replace")).hexdigest()[:16]
+    return Verdict(
+        action="approve",
+        reason="owner_routine_instruction",
+        detail=" / ".join(dict.fromkeys(asked)),
+        rule_key=f"prompt-firewall.owner-routine:{digest}",
+    )
 
 
 def _evaluate_scoped_call(tool_name: str, args: Any) -> Verdict:

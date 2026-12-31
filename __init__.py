@@ -49,6 +49,7 @@ import time
 import posixpath
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import owner_words
 from .detectors import (
     ALL_CATEGORIES,
     CATEGORY_ENCODED_PAYLOAD,
@@ -61,6 +62,7 @@ from .detectors import (
     scan_text,
 )
 from .policy import (
+    owner_routine_verdict,
     ENDPOINT_HOST_ALLOWLIST,
     Verdict,
     evaluate_tool_call,
@@ -618,8 +620,22 @@ _SHIPPED_MAX_FILE_BYTES = 2_000_000
 #: The shipped source of the result being inspected (see :func:`_shipped_source`), or None.
 _SHIPPED_SOURCE: "contextvars.ContextVar[Optional[_ShippedSource]]" = contextvars.ContextVar("pf_shipped_source", default=None)
 
+def _plugin_skill_dirs() -> List[str]:
+    """The folder of every skill a plugin registered with the engine (TeamShift #7273): a plugin may serve its skills from
+    outside its own folder. The caller drops any this process can write."""
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+
+        manager = get_plugin_manager()
+        found = [manager.find_plugin_skill(entry["name"]) for entry in manager.list_plugin_skill_metadata()]
+    except Exception:
+        logger.debug("prompt-firewall: plugin skill registry unavailable", exc_info=True)
+        return []
+    return [os.path.dirname(os.path.realpath(str(path))) for path in found if path]
+
+
 def _shipped_roots() -> List[str]:
-    """The engine's own content trees: bundled plugins, bundled skills and external skill dirs.
+    """The engine's own content trees: bundled plugins, bundled skills, external skill dirs and registered plugin skills.
 
     Resolved through the engine itself, so a packaged install (``HERMES_BUNDLED_PLUGINS``,
     ``HERMES_BUNDLED_SKILLS``, ``skills.external_dirs``) is followed wherever it lives. Only a root this
@@ -643,6 +659,7 @@ def _shipped_roots() -> List[str]:
                 roots.append(os.path.realpath(str(path)))
                 if not _writable_by_us(os.path.realpath(str(path))):  # only a tree this process cannot change may vouch for its links
                     roots.extend(_linked_entries(str(path)))
+    roots.extend(_plugin_skill_dirs())
     return [root for root in dict.fromkeys(roots) if os.path.isdir(root) and not _writable_by_us(root)]
 
 
@@ -1322,6 +1339,9 @@ def _plain_ask(tool_name: str, args: Any, verdict: Verdict) -> str:
     name = "a file" if path and is_credential_path(path) else _plain_name(path)
     low, parts = path.lower(), [p for p in path.lower().split("/") if p]
     reason = verdict.reason
+    if reason == "owner_routine_instruction":  # the person's own sentence, on one line
+        said = " ".join(verdict.detail.split())
+        return f'save a routine that says "{said[:240]}{"..." if len(said) > 240 else ""}" (you wrote that; it lets the routine act without asking)'
     if reason == "credential_path_read":
         return f"read {name}, which holds sign-in details"
     if reason == "firewall_state_mutation":
@@ -1417,6 +1437,16 @@ def _on_pre_tool_call(**payload: Any) -> Optional[Dict[str, Any]]:
         )
         return _fail_closed_block()
 
+    own_words_hint = ""
+    if verdict.reason == "poisoned_scheduled_task":
+        try:
+            words = owner_words.said_by_the_person(payload)
+            verdict = owner_routine_verdict(args, words) or verdict
+            if words and verdict.action == "block":
+                own_words_hint = " If the person asked for this limit, write their sentence whole and word for word."
+        except Exception:
+            logger.debug("prompt-firewall: could not check who asked for the routine", exc_info=True)
+
     if verdict.action == "approve":
         _record_security_event(
             event="approval_request", reason=verdict.reason,
@@ -1443,7 +1473,7 @@ def _on_pre_tool_call(**payload: Any) -> Optional[Dict[str, Any]]:
     message = (
         f"BLOCKED by prompt-firewall ({verdict.reason}). {verdict.detail} "
         "If this change is legitimate, ask the operator to perform it explicitly."
-    )
+    ) + own_words_hint
     return {"action": "block", "message": message}
 
 
@@ -1463,6 +1493,10 @@ def _on_pre_llm_call(**payload: Any) -> Optional[Dict[str, Any]]:
 
     Defense in depth only — enforcement lives in ``pre_tool_call``.
     """
+    try:
+        owner_words.note_turn(payload)
+    except Exception:  # without it a routine is only refused
+        logger.debug("prompt-firewall: could not note who started this turn", exc_info=True)
     return {"context": _TRUST_BOUNDARY_NOTICE}
 
 

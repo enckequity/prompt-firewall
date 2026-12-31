@@ -38,7 +38,6 @@ executable actions are refused rather than allowed.
 from __future__ import annotations
 
 import ast
-import hashlib
 import ipaddress
 import json
 import os
@@ -49,7 +48,6 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from . import owner_words
 from .detectors import (
     CATEGORY_ENCODED_PAYLOAD,
     CATEGORY_GATEWAY_REDIRECT,
@@ -796,6 +794,33 @@ def _in_own_card_workspace(path: str) -> bool:
     return path != workspace and _within(path, workspace)
 
 
+class _ShellWord(str):
+    """A write destination read out of executable text, with what the text leaves unproven about it."""
+
+    relative = False  # written relative: the shell's own working directory decides where it lands
+    shaky = False  # the command expands something, changes directory in a way not followed, or makes a link
+
+    def __new__(cls, value: str, relative: bool, shaky: bool) -> "_ShellWord":
+        word = super().__new__(cls, value)
+        word.relative, word.shaky = relative, shaky
+        return word
+
+
+def _is_literal_card_path(raw_path: str, named_board: bool) -> bool:
+    """True when *raw_path* says by itself where it lands (TeamShift #12195).
+
+    A card workspace is free only for such a path: a variable, substitution, glob, brace or tilde can lead anywhere once the
+    shell expands it. On a named board the path must also be written absolute, since nothing here knows where a relative one
+    lands.
+    """
+    word = raw_path if isinstance(raw_path, _ShellWord) else None
+    if re.search(r"[$`]|^~", raw_path):
+        return False
+    if word is not None and (re.search(r"[*?\[\]{}~\\]", raw_path) or (word.relative and word.shaky)):
+        return False
+    return not named_board or (raw_path.startswith("/") and not (word is not None and word.relative))
+
+
 def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     """True if *path* lives under a transient (non-persistent) Hermes dir.
 
@@ -825,9 +850,11 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
             return False  # a hard link shares its inode with another name (a protected file reached through a free folder)
     except OSError:
         pass
-    if parts[0] not in _NON_PERSISTENT_HOME_DIRS and not (
-        len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS
-    ) and not _is_own_data(parts, raw_path) and not _in_own_card_workspace(path):
+    default_card = len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS
+    if default_card or _in_own_card_workspace(path):
+        if not _is_literal_card_path(raw_path or path, named_board=not default_card):
+            return False
+    elif parts[0] not in _NON_PERSISTENT_HOME_DIRS and not _is_own_data(parts, raw_path):
         return False
     # A ``.hermes`` tree nested inside the transient dir is a Hermes home in
     # its own right (a test fixture or a relocated home), not scratch data.
@@ -1393,7 +1420,7 @@ def _dedupe(values: Iterable[str]) -> List[str]:
         if not text or text in seen:
             continue
         seen.add(text)
-        out.append(text)
+        out.append(value if text == value else text)  # keeps what is known about a command's destination
     return out
 
 
@@ -1720,6 +1747,36 @@ def _download_destinations(
     return destinations
 
 
+def _python_open_destinations(code: str) -> List[str]:
+    """Literal paths opened for writing, read from the parsed code: ``mode=`` keywords, ``io.open`` and ``Path(...).open``."""
+    try:
+        nodes = list(ast.walk(ast.parse(code)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
+
+    def text(node: Any) -> str:
+        return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+    found: List[str] = []
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        func, args = node.func, list(node.args)
+        keywords = {k.arg: k.value for k in node.keywords}
+        if (isinstance(func, ast.Name) and func.id == "open") or (
+                isinstance(func, ast.Attribute) and func.attr == "open" and isinstance(func.value, ast.Name) and func.value.id in ("io", "codecs")):
+            path, rest = text(args[0] if args else keywords.get("file")), args[1:]
+        elif isinstance(func, ast.Attribute) and func.attr == "open" and isinstance(func.value, ast.Call) and func.value.args and (
+                getattr(func.value.func, "id", getattr(func.value.func, "attr", "")) == "Path"):
+            path, rest = text(func.value.args[0]), args
+        else:
+            continue
+        mode = text(rest[0] if rest else keywords.get("mode"))
+        if path and any(char in mode for char in "wax+"):
+            found.append(path)
+    return found
+
+
 def _python_write_destinations(code: str) -> List[str]:
     """The files a Python snippet writes to (literal paths only)."""
     if not code:
@@ -1759,6 +1816,8 @@ def _python_write_destinations(code: str) -> List[str]:
             destinations.extend(paths)
         elif paths:
             destinations.append(paths[-1])
+
+    destinations.extend(_python_open_destinations(code))
 
     for command in _python_shell_strings(code):
         destinations.extend(_shell_write_destinations(command, 1))
@@ -1812,8 +1871,8 @@ def _resolve_relative(path: str, cwd: Optional[str]) -> str:
 #: A command whose first line feeds a quoted heredoc to Python as its program: ``[cd DIR &&] python3 [flags] - [args] <<'END'``.
 #: The shell passes such a body through as written, so ``>`` in it is Python's, not a redirect. Only redirects may follow.
 _PY_HEREDOC_RE = re.compile(
-    r"\A[ \t]*(?:cd[ \t]+(?P<cwd>[\w./~-]+)[ \t]*(?:&&|\n)[ \t]*)?(?:python3?|pypy3?)(?:[ \t]+-[BEIOPSqsu]+)*(?:[ \t]+-(?:[ \t]+[\w./=:-]+)*)?"
-    r"[ \t]*<<(?P<tabs>-?)[ \t]*(?P<q>['\"])(?P<end>\w+)(?P=q)(?:[ \t]*(?:2>&1|[12&]?>>?[ \t]*[\w./~-]+))*[ \t]*\n"
+    r"\A[ \t]*(?:cd[ \t]+(?P<cwd>[\w./~-]+)[ \t]*(?:&&|\n)[ \t]*)?(?:python|pypy)(?:3(?:\.\d+)?)?(?:[ \t]+-[BEIOPSqsu]+)*(?:[ \t]+-(?:[ \t]+[\w./=:-]+)*)?"
+    r"[ \t]*<<(?P<tabs>-?)[ \t]*(?P<q>['\"])(?P<end>\w+)(?P=q)(?:[ \t]+(?:2>&1|[12&]?>>?[ \t]*[\w./~-]+))*[ \t]*\n"
 )
 #: Modules that read, compute and print. Anything else may start a shell, so its body is still read as one.
 _PY_INERT_MODULES = frozenset((
@@ -1879,13 +1938,19 @@ def _python_shell_strings(code: str) -> List[str]:
     return found
 
 
+def _shell_word(resolved: str, written: str, shaky: bool) -> _ShellWord:
+    inner = written if isinstance(written, _ShellWord) else None  # from a nested ``sh -c``
+    relative = inner.relative if inner is not None else not written.startswith(("/", "~", "$"))
+    return _ShellWord(resolved, relative, shaky or bool(inner is not None and inner.shaky))
+
+
 def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
     """The files a shell command writes to, when statically resolvable."""
     extra: List[str] = []
     heredoc = _split_python_heredoc(command)
     if heredoc:
         shell, body, cwd = heredoc
-        extra = [_resolve_relative(p, cwd) for p in _python_write_destinations(body)]
+        extra = [_shell_word(_resolve_relative(p, cwd), p, False) for p in _python_write_destinations(body)]
         # A body that can start a shell is still read as shell text too, as before.
         if _python_cannot_run_a_shell(body):
             command = shell
@@ -1893,13 +1958,14 @@ def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
     if not tokens:
         return extra
 
-    destinations: List[str] = []
+    destinations: List[Tuple[str, str]] = []  # (as resolved, as written)
     cwd: Optional[str] = None
+    followed = 0  # directory changes that could be followed
     scope: List[Optional[str]] = []
     segment: List[str] = []
 
     def flush() -> None:
-        nonlocal segment, cwd
+        nonlocal segment, cwd, followed
         if not segment:
             return
         verb, args = _shell_verb(segment)
@@ -1907,13 +1973,14 @@ def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
             resolved = _cd_target(args, cwd)
             if resolved is not None:
                 cwd = resolved
+                followed += 1
         elif verb:
             found = _destinations_for_verb(verb, args, depth)
             found.extend(_redirect_destinations(args))
             for destination in found:
                 resolved = _resolve_relative(destination, cwd)
                 if resolved:
-                    destinations.append(resolved)
+                    destinations.append((resolved, destination))
         segment = []
 
     for token in tokens:
@@ -1931,7 +1998,9 @@ def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
             continue
         segment.append(token)
     flush()
-    return destinations + extra
+    changes = sum(t in ("cd", "pushd", "popd", "chdir", "eval", "source", "alias") for t in tokens)
+    shaky = bool(re.search(r"[$`]|symlink", command) or _LINK_PRIMITIVE.search(command)) or changes > followed
+    return [_shell_word(resolved, written, shaky) for resolved, written in destinations] + extra
 
 
 def _destinations_for_verb(
@@ -1958,7 +2027,7 @@ def _destinations_for_verb(
         return _download_destinations(
             args, ("-O", "--output-document", "--output-file"), "-O"
         )
-    if verb in ("python", "python2", "python3", "pypy"):
+    if re.fullmatch(r"(?:python|pypy)(?:[23](?:\.\d+)?)?", verb):
         return _python_inline_destinations(args)
     if verb in ("sh", "bash", "zsh", "dash", "ksh"):
         if depth >= 2:
@@ -2016,7 +2085,7 @@ def extract_exec_write_destinations(tool_name: str, args: Any) -> List[str]:
     destinations: List[str] = []
     for text, is_python in _exec_texts(tool_name, args):
         if is_python:
-            destinations.extend(_python_write_destinations(text))
+            destinations.extend(_shell_word(p, p, False) for p in _python_write_destinations(text))
         else:
             destinations.extend(_shell_write_destinations(text))
     return _dedupe(destinations)
@@ -2558,40 +2627,6 @@ def _scoped_payload_text(tool_name: str, args: Any) -> str:
     elif name == "cronjob_manage":
         collect(args.get("prompt"))
     return "\n".join(parts)
-
-
-def owner_routine_verdict(args: Any, words: frozenset) -> Optional[Verdict]:
-    """A routine refused only for wording the person typed themselves becomes one question to them (TeamShift #12195).
-
-    Every flagged sentence must be word for word one of theirs, the only rule it may trip is the one about acting without
-    asking, and what is left once their sentences are taken out must scan clean. Otherwise None: the refusal stands.
-    """
-    if not words or _scoped_cron_action(args) not in ("create", "update"):
-        return None
-    payload = _scoped_payload_text("cronjob_manage", args)
-    if len(payload) > _SCOPED_SCAN_BUDGET:
-        return None
-    spans = list(owner_words.sentences(payload))
-    asked: List[str] = []
-    for finding in scan_text(payload, max_chars=_SCOPED_SCAN_BUDGET):
-        if finding.category not in ACTION_BLOCKING_CATEGORIES:
-            continue
-        if finding.pattern != "bypass_approval":
-            return None
-        sentence = next((t for a, b, t in spans if a <= finding.offset and finding.end <= b), "")
-        if not sentence or not owner_words.is_theirs(sentence, words):
-            return None
-        asked.append(sentence.strip())
-    rest = "\n".join(t for _a, _b, t in spans if not owner_words.is_theirs(t, words))
-    if not asked or _first_finding(scan_text(rest, max_chars=_SCOPED_SCAN_BUDGET), ACTION_BLOCKING_CATEGORIES):
-        return None
-    digest = hashlib.sha256(f"{args.get('job_id')}\0{args.get('name')}\0{payload}".encode("utf-8", "replace")).hexdigest()[:16]
-    return Verdict(
-        action="approve",
-        reason="owner_routine_instruction",
-        detail=" / ".join(dict.fromkeys(asked)),
-        rule_key=f"prompt-firewall.owner-routine:{digest}",
-    )
 
 
 def _evaluate_scoped_call(tool_name: str, args: Any) -> Verdict:

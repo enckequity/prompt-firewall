@@ -797,6 +797,29 @@ def _is_own_card_file(raw_path: str) -> bool:
     return _in_own_card_workspace(real) and not is_protected_path(real, card_file=True)
 
 
+#: The arguments of a call that writes the one file its ``path`` names.
+_SINGLE_FILE_ARGS = frozenset(("path", "content", "old_string", "new_string", "replace_all", "mode", "patch", "cross_profile"))
+
+
+def _single_file_path(name: str, args: Any) -> str:
+    """The ``path`` of a ``write_file`` or replace-form ``patch`` call that carries no patch body, else ""."""
+    if name not in ("write_file", "patch") or not isinstance(args, dict) or set(args) - _SINGLE_FILE_ARGS:
+        return ""
+    if args.get("patch") or args.get("mode", "replace") != "replace":
+        return ""
+    path = args.get("path")
+    return path if isinstance(path, str) and path == path.strip() else ""
+
+
+def _is_secret_or_memory_file(path: str) -> bool:
+    """True when *path*, inside this card's workspace, is named like a credential or memory file."""
+    real = os.path.realpath(path)
+    inside = real[len(normalize_path(os.environ.get("HERMES_KANBAN_WORKSPACE", ""))) + 1:].split("/")
+    memory = {name.lower() for name in PROTECTED_HERMES_HOME_FILES}
+    return any(marker in real for marker in CREDENTIAL_DIR_MARKERS) or any(
+        _OWN_DATA_DENY_FILE.search(part) or part.lower() in memory for part in inside)
+
+
 def _matches_protected_alias(raw_path: str, card_file: bool = False) -> bool:
     target = normalize_path(raw_path)
     if not target:
@@ -1826,10 +1849,11 @@ _PY_HEREDOC_RE = re.compile(
 #: Modules that read, compute and print.
 _PY_INERT_MODULES = frozenset((
     "base64", "collections", "csv", "datetime", "decimal", "functools", "glob", "hashlib", "html", "io", "itertools", "json",
-    "math", "os", "pathlib", "re", "statistics", "string", "sys", "textwrap", "time", "urllib", "zoneinfo",
+    "math", "os", "pathlib", "re", "statistics", "sys", "textwrap", "time", "urllib", "zoneinfo",
 ))
 _PY_SHELL_NAMES = frozenset((
-    "__builtins__", "__import__", "builtins", "compile", "eval", "exec", "fork", "forkpty", "getattr", "globals", "locals", "modules",
+    "Formatter", "__builtins__", "__import__", "builtins", "compile", "eval", "exec", "fork", "forkpty", "get_field", "getattr",
+    "globals", "locals", "modules",
     "popen", "posix_spawn", "posix_spawnp", "startfile", "system", "vars",
 ))
 
@@ -1872,7 +1896,6 @@ def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
     heredoc = _split_python_heredoc(command)
     if heredoc:
         shell, body = heredoc
-        # Absolute paths only: where a relative one lands depends on the shell. A card's own files are left to the shell rules.
         in_python = [p for p in _python_write_destinations(body) if p.startswith("/") and not _is_own_card_file(p)]
         if _python_cannot_run_a_shell(body):
             command = shell
@@ -2955,7 +2978,10 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     # ------------------------------------------------------------------ #
     # 5. Writes to protected surfaces.
     # ------------------------------------------------------------------ #
-    protected_targets = [t for t in targets if is_protected_path(t) and not (name in WRITE_TOOLS and _is_own_card_file(t))]
+    card_path = _single_file_path(name, args)
+    if card_path and not (_is_own_card_file(card_path) and not _is_secret_or_memory_file(card_path)):
+        card_path = ""
+    protected_targets = [t for t in targets if is_protected_path(t) and t != card_path]
     if protected_targets:
         # One verdict speaks for the whole call, so the most serious target decides it, whatever order the call lists them in.
         target = min(protected_targets, key=lambda t: (

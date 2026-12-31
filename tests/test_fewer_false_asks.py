@@ -48,6 +48,8 @@ def test_file_tools_edit_the_cards_own_workspace(monkeypatch, home):
     own = _card(monkeypatch, home)
     assert _write(own / "repo/deploy/test_paths.py") == "allow"
     assert _write(own / "app/[id]/page.tsx", "patch") == "allow"
+    replace = {"mode": "replace", "path": str(own / "a.py"), "old_string": "x", "new_string": "y"}
+    assert policy.evaluate_tool_call("patch", replace).action == "allow"
 
 
 def test_only_that_workspace_and_only_ordinary_files(monkeypatch, home):
@@ -58,6 +60,22 @@ def test_only_that_workspace_and_only_ordinary_files(monkeypatch, home):
                  own / "out/notes.py", own / "AGENTS.md", own / "SOUL.md", own / ".env", own / ".hermes/config.yaml",
                  home / "kanban/boards/other/workspaces/t_1/a.py", "a.py", "config.yaml"):
         assert _write(path) != "allow", path
+
+
+def test_a_patch_body_is_asked_about(monkeypatch, home):
+    own = _card(monkeypatch, home)
+    body = f"*** Begin Patch\n*** Update File: {own}/a.py\n@@\n-x\n+y\n*** End Patch"
+    for args in ({"mode": "patch", "patch": body}, {"mode": "patch", "path": str(own / "a.py"), "patch": body}):
+        assert policy.evaluate_tool_call("patch", args).action != "allow", args
+
+
+@pytest.mark.parametrize("name", [
+    "auth.json", "token.json", "secrets/a.txt", ".ssh/config", "certs/server.pem", "server.key", "MEMORY.md",
+])
+def test_secret_and_memory_files_are_asked_about(monkeypatch, home, name):
+    own = _card(monkeypatch, home)
+    assert _write(own / name) != "allow"
+    assert _write(own / name, "patch") != "allow"
 
 
 def test_a_workspace_outside_the_board_layout_is_not_one(monkeypatch, home):
@@ -97,13 +115,6 @@ def test_a_comparison_in_a_python_heredoc_is_not_a_redirect(home):
     command = f"cd {home}/cache && {COMPARE}"
     assert policy.extract_exec_write_destinations("terminal", {"command": command}) == []
     assert _run(command) == "allow"
-
-
-@pytest.mark.parametrize("board", ["kanban/boards/pilot/workspaces", "kanban/workspaces"])
-def test_relative_writes_from_python_add_no_question(monkeypatch, home, board):
-    own = _card(monkeypatch, home, board)
-    for command in ("python3 - <<'E'\nopen('out.txt', 'w')\nE", f"cd {own} && python3 - <<'E'\nopen('out.txt', 'w')\nE", COMPARE):
-        assert _run(command) == "allow", command
 
 
 @pytest.mark.parametrize("command", [

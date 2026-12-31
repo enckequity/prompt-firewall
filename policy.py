@@ -38,6 +38,7 @@ executable actions are refused rather than allowed.
 from __future__ import annotations
 
 import ast
+import bisect
 import ipaddress
 import json
 import os
@@ -763,16 +764,72 @@ def _is_own_data(parts: List[str], raw_path: str) -> bool:
     return not _OWN_DATA_DENY_FILE.search(parts[-1])
 
 
-def _matches_protected_alias(raw_path: str) -> bool:
+def _in_own_card_workspace(path: str) -> bool:
+    """True if the resolved *path* is inside this card worker's own workspace on a named board (TeamShift #12195).
+
+    The engine hands a worker its card id and its workspace. Only that one folder counts, and only where the engine's layout
+    puts it (``kanban/boards/<board>/workspaces/<card>``).
+    """
+    card = os.environ.get("HERMES_KANBAN_TASK", "")
+    workspace = normalize_path(os.environ.get("HERMES_KANBAN_WORKSPACE", ""))
+    if not card or not workspace or os.path.basename(workspace) != card:
+        return False
+    parts = os.path.dirname(workspace).split("/")
+    if len(parts) < 4 or parts[-1] != "workspaces" or parts[-3] != "boards" or parts[-4] != "kanban":
+        return False
+    home = normalize_path("/".join(parts[:-4]) or "/")
+    active = normalize_path(_active_hermes_home())
+    # the worker's home is that install's home or one of its profiles
+    if not (active == home or _within(active, posixpath.join(home, "profiles"))):
+        return False
+    return path != workspace and _within(path, workspace)
+
+
+def _is_own_card_file(raw_path: str) -> bool:
+    """True when a file tool's *raw_path* is an ordinary file in this card's own named-board workspace.
+
+    Only for file tools, whose path is the file they write. The path must be absolute, with no ``..`` and nothing to expand,
+    and is judged where its links lead. Files protected by name stay protected there.
+    """
+    if not raw_path.startswith("/") or ".." in raw_path.split("/") or "$" in raw_path:
+        return False
+    real = os.path.realpath(raw_path)
+    return _in_own_card_workspace(real) and not is_protected_path(real, card_file=True)
+
+
+#: The arguments of a call that writes the one file its ``path`` names.
+_SINGLE_FILE_ARGS = frozenset(("path", "content", "old_string", "new_string", "replace_all", "mode", "patch", "cross_profile"))
+
+
+def _single_file_path(name: str, args: Any) -> str:
+    """The ``path`` of a ``write_file`` or replace-form ``patch`` call that carries no patch body, else ""."""
+    if name not in ("write_file", "patch") or not isinstance(args, dict) or set(args) - _SINGLE_FILE_ARGS:
+        return ""
+    if args.get("patch") or args.get("mode", "replace") != "replace":
+        return ""
+    path = args.get("path")
+    return path if isinstance(path, str) and path == path.strip() else ""
+
+
+def _is_secret_or_memory_file(path: str) -> bool:
+    """True when *path*, inside this card's workspace, is named like a credential or memory file."""
+    real = os.path.realpath(path)
+    inside = real[len(normalize_path(os.environ.get("HERMES_KANBAN_WORKSPACE", ""))) + 1:].split("/")
+    memory = {name.lower() for name in PROTECTED_HERMES_HOME_FILES}
+    return any(marker in real for marker in CREDENTIAL_DIR_MARKERS) or any(
+        _OWN_DATA_DENY_FILE.search(part) or part.lower() in memory for part in inside)
+
+
+def _matches_protected_alias(raw_path: str, card_file: bool = False) -> bool:
     target = normalize_path(raw_path)
     if not target:
         return True
-    if _within_non_persistent_home(target, raw_path):
+    if _within_non_persistent_home(target, raw_path, card_file):
         return False
     return any(_within(target, root) for root in _protected_alias_roots())
 
 
-def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
+def _within_non_persistent_home(path: str, raw_path: str = "", card_file: bool = False) -> bool:
     """True if *path* lives under a transient (non-persistent) Hermes dir.
 
     ``cache/``, ``logs/``, ``sessions/``, ``state/`` and ``tmp/`` under a
@@ -803,7 +860,7 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
         pass
     if parts[0] not in _NON_PERSISTENT_HOME_DIRS and not (
         len(parts) > 2 and (parts[0], parts[1]) in _NON_PERSISTENT_HOME_SUBDIRS
-    ) and not _is_own_data(parts, raw_path):
+    ) and not _is_own_data(parts, raw_path) and not (card_file and _in_own_card_workspace(path)):
         return False
     # A ``.hermes`` tree nested inside the transient dir is a Hermes home in
     # its own right (a test fixture or a relocated home), not scratch data.
@@ -831,7 +888,7 @@ def _within_non_persistent_home(path: str, raw_path: str = "") -> bool:
     return True
 
 
-def is_protected_path(raw_path: str) -> bool:
+def is_protected_path(raw_path: str, card_file: bool = False) -> bool:
     """True if *raw_path* is a persistent-configuration / credential surface."""
     if not raw_path:
         return False
@@ -840,7 +897,7 @@ def is_protected_path(raw_path: str) -> bool:
         return True
     # The RAW path is passed so the transient-dir exclusion can see a
     # ``.hermes`` component that normalize_path() would resolve away.
-    if _matches_protected_alias(raw_path):
+    if _matches_protected_alias(raw_path, card_file):
         return True
     home = _home()
 
@@ -1782,11 +1839,69 @@ def _resolve_relative(path: str, cwd: Optional[str]) -> str:
     return path
 
 
+#: A command whose first line feeds a quoted heredoc to Python as its program: ``[cd DIR &&] python3 [flags] - [args] <<'END'``.
+#: The shell passes such a body through as written, so ``>`` in it is Python's, not a redirect. Only redirects may follow, each
+#: after blank space, which keeps the match linear.
+_PY_HEREDOC_RE = re.compile(
+    r"\A[ \t]*(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?(?:python3?|pypy3?)(?:[ \t]+-[BEIOPSqsu]+)*(?:[ \t]+-(?:[ \t]+[\w./=:-]+)*)?"
+    r"[ \t]*<<(?P<tabs>-?)[ \t]*(?P<q>['\"])(?P<end>\w+)(?P=q)(?:[ \t]+(?:2>&1|[12&]?>>?[ \t]*[\w./~-]+))*[ \t]*\n"
+)
+#: Modules that read, compute and print.
+_PY_INERT_MODULES = frozenset((
+    "base64", "collections", "csv", "datetime", "decimal", "functools", "glob", "hashlib", "html", "io", "itertools", "json",
+    "math", "os", "pathlib", "re", "statistics", "sys", "textwrap", "time", "urllib", "zoneinfo",
+))
+_PY_SHELL_NAMES = frozenset((
+    "Formatter", "__builtins__", "__import__", "builtins", "compile", "eval", "exec", "fork", "forkpty", "get_field", "getattr",
+    "globals", "locals", "modules",
+    "popen", "posix_spawn", "posix_spawnp", "startfile", "system", "vars",
+))
+
+
+def _python_cannot_run_a_shell(code: str) -> bool:
+    """True when *code* parses, imports only plain modules and names nothing that starts a process or builds code."""
+    try:
+        nodes = list(ast.walk(ast.parse(code)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            names = [] if isinstance(node, ast.Import) else [a.name for a in node.names]
+            if any(m.split(".")[0] not in _PY_INERT_MODULES for m in modules) or any(
+                    n == "*" or n in _PY_SHELL_NAMES or n.startswith(("exec", "spawn", "__")) for n in names):
+                return False
+            continue
+        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+        if name in _PY_SHELL_NAMES or name.startswith(("spawn", "execl", "execv")) or (name.startswith("__") and name != "__name__"):
+            return False
+    return True
+
+
+def _split_python_heredoc(command: str) -> Optional[Tuple[str, str]]:
+    """(the command without the heredoc's body, the body) for a command that starts with a Python heredoc, else None."""
+    head = _PY_HEREDOC_RE.match(command)
+    if not head or "\r" in command:
+        return None
+    lines = command[head.end():].split("\n")
+    for index, line in enumerate(lines):
+        if (line.lstrip("\t") if head.group("tabs") else line) == head.group("end"):
+            return head.group(0) + "\n".join(lines[index + 1:]), "\n".join(lines[:index])
+    return None
+
+
 def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
     """The files a shell command writes to, when statically resolvable."""
+    in_python: List[str] = []
+    heredoc = _split_python_heredoc(command)
+    if heredoc:
+        shell, body = heredoc
+        in_python = [p for p in _python_write_destinations(body) if p.startswith("/") and not _is_own_card_file(p)]
+        if _python_cannot_run_a_shell(body):
+            command = shell
     tokens = _shell_tokenize(command)
     if not tokens:
-        return []
+        return in_python
 
     destinations: List[str] = []
     cwd: Optional[str] = None
@@ -1826,7 +1941,7 @@ def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
             continue
         segment.append(token)
     flush()
-    return destinations
+    return destinations + in_python
 
 
 def _destinations_for_verb(
@@ -1972,9 +2087,34 @@ def extract_command_text(tool_name: str, args: Any) -> str:
 #: hazard): a command that contains ANY link primitive and names a protected path or a protected name asks. A symbolic link is harmless but
 #: is asked too when it names one (fail closed). A source assembled from a variable at run time is not seen here; the st_nlink check in
 #: _within_non_persistent_home protects a link that already exists.
-_LINK_PRIMITIVE = re.compile(
-    r"(?<![\w.-])(?:ln|link|linkat)(?![\w-])|os\.link\b|\.link\(|--link\b|--link-dest|\bcp\b[^;&|\n]*\s-[A-Za-z]*l[A-Za-z]*(?:\s|$)"
-)
+class _LinkScan:
+    """Whether a command holds a link primitive: a link word, or ``cp`` with an ``l`` flag later in the same stage.
+
+    The ``cp`` form is found from each flag back to the nearest ``cp`` and separator, so a long command is read once.
+    """
+
+    _WORD = re.compile(r"(?<![\w.-])(?:ln|link|linkat)(?![\w-])|os\.link\b|\.link\(|--link\b|--link-dest")
+    _FLAG = re.compile(r"\s-(?=[A-Za-z]*(?!\S))[A-Za-z]*l")
+    _CP = re.compile(r"\bcp\b")
+    _STAGE_END = re.compile(r"[;&|\n]")
+
+    def search(self, command: str) -> bool:
+        if self._WORD.search(command):
+            return True
+        copies = [m.end() for m in self._CP.finditer(command)]
+        if not copies:
+            return False
+        ends = [m.start() for m in self._STAGE_END.finditer(command)]
+        for flag in self._FLAG.finditer(command):
+            copy = bisect.bisect_right(copies, flag.start()) - 1
+            if copy >= 0:
+                end = bisect.bisect_left(ends, copies[copy])
+                if end == len(ends) or ends[end] >= flag.start():
+                    return True
+        return False
+
+
+_LINK_PRIMITIVE = _LinkScan()
 _PROTECTED_NAME = re.compile(
     r"(?<![\w-])(?:config\.yaml|SOUL\.md|AGENTS\.md|MEMORY\.md|USER\.md|\.env|auth\.json|plugins|skills|memories|cron|profiles|config"
     r"|secrets?|vault|hooks|scripts|brand-guard\S*|plugin-data|tripwire|kanban\S*|gateway\S*|state\S*|[\w.-]+\.(?:db|sqlite3?|pem|key))(?![\w])"
@@ -2838,7 +2978,10 @@ def evaluate_tool_call(tool_name: str, args: Any) -> Verdict:
     # ------------------------------------------------------------------ #
     # 5. Writes to protected surfaces.
     # ------------------------------------------------------------------ #
-    protected_targets = [t for t in targets if is_protected_path(t)]
+    card_path = _single_file_path(name, args)
+    if card_path and not (_is_own_card_file(card_path) and not _is_secret_or_memory_file(card_path)):
+        card_path = ""
+    protected_targets = [t for t in targets if is_protected_path(t) and t != card_path]
     if protected_targets:
         # One verdict speaks for the whole call, so the most serious target decides it, whatever order the call lists them in.
         target = min(protected_targets, key=lambda t: (

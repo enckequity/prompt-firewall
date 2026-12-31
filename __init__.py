@@ -618,8 +618,25 @@ _SHIPPED_MAX_FILE_BYTES = 2_000_000
 #: The shipped source of the result being inspected (see :func:`_shipped_source`), or None.
 _SHIPPED_SOURCE: "contextvars.ContextVar[Optional[_ShippedSource]]" = contextvars.ContextVar("pf_shipped_source", default=None)
 
+def _plugin_skill_dirs() -> List[str]:
+    """The folder of every skill a plugin registered with the engine (TeamShift #7273): a plugin may serve its skills from
+    outside its own folder. Never the filesystem root or a folder that holds the data directory: that would vouch for
+    everything under it. The caller also drops any this process can write."""
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+
+        manager = get_plugin_manager()
+        found = [manager.find_plugin_skill(entry["name"]) for entry in manager.list_plugin_skill_metadata()]
+    except Exception:
+        logger.debug("prompt-firewall: plugin skill registry unavailable", exc_info=True)
+        return []
+    home = os.path.realpath(_hermes_home())
+    folders = [os.path.dirname(os.path.realpath(str(path))) for path in found if path]
+    return [d for d in folders if not (home + os.sep).startswith(d.rstrip(os.sep) + os.sep)]
+
+
 def _shipped_roots() -> List[str]:
-    """The engine's own content trees: bundled plugins, bundled skills and external skill dirs.
+    """The engine's own content trees: bundled plugins, bundled skills, external skill dirs and registered plugin skills.
 
     Resolved through the engine itself, so a packaged install (``HERMES_BUNDLED_PLUGINS``,
     ``HERMES_BUNDLED_SKILLS``, ``skills.external_dirs``) is followed wherever it lives. Only a root this
@@ -643,6 +660,7 @@ def _shipped_roots() -> List[str]:
                 roots.append(os.path.realpath(str(path)))
                 if not _writable_by_us(os.path.realpath(str(path))):  # only a tree this process cannot change may vouch for its links
                     roots.extend(_linked_entries(str(path)))
+    roots.extend(_plugin_skill_dirs())
     return [root for root in dict.fromkeys(roots) if os.path.isdir(root) and not _writable_by_us(root)]
 
 

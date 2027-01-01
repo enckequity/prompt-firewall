@@ -1870,13 +1870,48 @@ def _split_python_heredoc(command: str) -> Optional[Tuple[str, str]]:
     return None
 
 
-def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
+#: ``cat > FILE <<'END'``: the shell saves such a body as written, so ``a > 1000`` in it is the file's own text.
+_SAVED_HEREDOC_RE = re.compile(
+    r"(?:\A|[;&\n])[ \t]*cat[ \t]+>>?[ \t]*(?P<file>[\w./-]+)[ \t]*<<(?P<tabs>-?)[ \t]*(?P<q>['\"])(?P<end>\w+)(?P=q)[ \t]*\n")
+#: Words that could make a shell read a saved file, or make it a program.
+_RUNS_SAVED_RE = re.compile(
+    r"(?<![\w-])(?:(?:ba|z|da|k|a)?sh|source|eval|exec|xargs|chmod|install|SHELL)(?![\w-])|(?<![\w./-])\.[ \t]"
+    r"|(?:\A|[;&|(\n])[ \t]*[\"']?[$`]")
+_COMMAND_WORD_RE = re.compile(r"(?:\A|[;&|(\n])[ \t]*([\w./-]+)")
+
+
+def _split_saved_heredocs(command: str) -> Tuple[str, List[str]]:
+    """(the command without the bodies it saves to files, the bodies), or all of it when a shell might run a saved file."""
+    kept, bodies, files, at = "", [], set(), 0
+    while True:
+        head = _SAVED_HEREDOC_RE.search(command, at)
+        if not head:
+            break
+        lines = re.compile(r"^" + ("\t*" if head.group("tabs") else "") + head.group("end") + r"$", re.M)
+        stop = lines.search(command, head.end())
+        if not stop or "\r" in command:
+            return command, []
+        bodies.append(command[head.end():stop.start()])
+        files.add(posixpath.basename(head.group("file")))
+        kept += command[at:head.end()]
+        at = stop.start()
+    kept += command[at:]
+    if (_RUNS_SAVED_RE.search(kept) or any(b.startswith("#!") for b in bodies)
+            or any(posixpath.splitext(f)[1] in ("", ".sh", ".bash", ".zsh", ".command") for f in files)
+            or any(posixpath.basename(word) in files for word in _COMMAND_WORD_RE.findall(kept))):
+        return command, []
+    return kept, bodies
+
+
+def _shell_write_destinations(command: str, depth: int = 0, in_saved: bool = False) -> List[str]:
     """The files a shell command writes to, when statically resolvable."""
-    in_python: List[str] = []
+    command, saved = (command, []) if in_saved else _split_saved_heredocs(command)
+    # A relative name in a saved body is not a place this command writes. A full path in it is judged as before.
+    in_python = [p for body in saved for p in _shell_write_destinations(body, depth, True) if p[0] in "/~$" or ".." in p]
     heredoc = _split_python_heredoc(command)
     if heredoc:
         shell, body = heredoc
-        in_python = [p for p in _python_write_destinations(body) if p.startswith("/") and not _is_own_card_file(p)]
+        in_python += [p for p in _python_write_destinations(body) if p.startswith("/") and not _is_own_card_file(p)]
         if _python_cannot_run_a_shell(body):
             command = shell
     tokens = _shell_tokenize(command)

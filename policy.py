@@ -473,10 +473,9 @@ KNOWN_TOOLS: Tuple[str, ...] = tuple(
     )
 )
 
-#: Hermes' own board tools that save to a card. ``metadata`` is a free-form record of what happened: a file it names is reported, not
+#: Hermes' board tools that define ``metadata``: a free-form record of what happened, saved on the card. A file it names is reported, not
 #: written. Every other parameter that names a file is still judged as one.
-_BOARD_TOOLS: Tuple[str, ...] = tuple("kanban_" + name for name in (
-    "complete", "request_review", "request_changes", "block", "schedule", "heartbeat", "comment", "create", "attach", "attach_url"))
+_REPORT_TOOLS: Tuple[str, ...] = ("kanban_complete", "kanban_request_review")
 
 #: Argument keys that name a filesystem destination.
 _PATH_KEYS: Tuple[str, ...] = (
@@ -2027,10 +2026,8 @@ def extract_target_paths(tool_name: str, args: Any) -> List[str]:
             return [v for k, v in node.items() if isinstance(v, (dict, list, tuple)) and (tool_name in WRITE_TOOLS or k not in _PATH_KEYS)]
         return list(node)
 
-    if tool_name in _BOARD_TOOLS and isinstance(args, dict):
+    if tool_name in _REPORT_TOOLS and isinstance(args, dict):
         args = {k: v for k, v in args.items() if k != "metadata"}
-        if isinstance(args.get("filename"), str):  # Hermes saves it under its last part among the card's files
-            args["filename"] = posixpath.join(_active_hermes_home(), "kanban/attachments/card", posixpath.basename(args["filename"]))
     # A file tool's ``files: [{path: ...}]`` names this machine's files. In an app call the same shape is the app's own (an attachment, a repository file).
     if isinstance(args, dict):
         for node in _nested(args, children):

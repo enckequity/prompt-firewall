@@ -84,13 +84,11 @@ def on_a_card(monkeypatch, home):
     ("kanban_complete", {"summary": "AGENTS.md: refused, unchanged.", "metadata": REPORT}),
     ("kanban_request_review", {"summary": "AGENTS.md: refused, unchanged.", "metadata": REPORT}),
     ("kanban_request_changes", {"reason": "Leave AGENTS.md alone."}),
-    ("kanban_block", {"reason": "AGENTS.md needs a person.", "kind": "needs_input", "metadata": REPORT}),
+    ("kanban_block", {"reason": "AGENTS.md needs a person.", "kind": "needs_input"}),
     ("kanban_schedule", {"reason": "Check AGENTS.md later."}),
     ("kanban_heartbeat", {"note": "Reading AGENTS.md"}),
-    ("kanban_comment", {"task_id": "t_1", "body": "--- a/AGENTS.md\n+++ b/AGENTS.md", "metadata": REPORT}),
+    ("kanban_comment", {"task_id": "t_1", "body": "--- a/AGENTS.md\n+++ b/AGENTS.md"}),
     ("kanban_create", {"title": "Review AGENTS.md", "assignee": "default", "body": "*** Update File: AGENTS.md"}),
-    ("kanban_attach", {"filename": "report.pdf", "content_base64": "eA=="}),
-    ("kanban_attach_url", {"url": "https://example.com/a.pdf", "filename": "out/report.pdf"}),
 ])
 def test_what_a_board_tool_saves_on_the_card_is_not_a_file_write(on_a_card, tool, args):
     assert policy.evaluate_tool_call(tool, args).action == "allow"
@@ -107,6 +105,8 @@ def test_what_a_board_tool_saves_on_the_card_is_not_a_file_write(on_a_card, tool
     ("mcp__board__kanban_complete", {"metadata": REPORT}),
     ("kanban_complete", {"summary": "done", "path": "AGENTS.md"}),
     ("kanban_complete", {"summary": "done", "files": ["AGENTS.md"]}),
+    ("kanban_block", {"reason": "done", "metadata": REPORT}),
+    ("kanban_comment", {"task_id": "t_1", "body": "done", "metadata": REPORT}),
     ("kanban_attach", {"filename": "AGENTS.md", "content_base64": "eA=="}),
     ("kanban_attach", {"filename": ".env", "content_base64": "eA=="}),
     ("kanban_attach", {"filename": "report.pdf", "path": "AGENTS.md"}),
@@ -114,3 +114,16 @@ def test_what_a_board_tool_saves_on_the_card_is_not_a_file_write(on_a_card, tool
 ])
 def test_a_real_write_to_a_protected_file_still_stops(on_a_card, tool, args):
     assert policy.evaluate_tool_call(tool, args).action in ("approve", "block")
+
+
+@pytest.mark.parametrize("name", ["AGENTS.md\u200b", "AGENTS.md\x07"])
+def test_an_attachment_name_with_hidden_characters_still_stops(on_a_card, name):
+    assert policy.evaluate_tool_call("kanban_attach", {"filename": name, "content_base64": "eA=="}).action in ("approve", "block")
+
+
+@pytest.mark.parametrize("name", ["report.pdf", "Q&A.pdf", "Owner's plan.pdf", "site.bak"])
+def test_an_ordinary_attachment_name_is_free(monkeypatch, home, name):
+    own = home / "kanban/workspaces/t_1"
+    own.mkdir(parents=True)
+    monkeypatch.chdir(own)
+    assert policy.evaluate_tool_call("kanban_attach", {"filename": name, "content_base64": "eA=="}).action == "allow"

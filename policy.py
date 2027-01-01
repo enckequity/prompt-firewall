@@ -800,6 +800,21 @@ def _is_secret_or_memory_file(path: str) -> bool:
         _OWN_DATA_DENY_FILE.search(part) or part.lower() in memory for part in inside)
 
 
+def _is_free_output(path: str) -> bool:
+    """True when a command may redirect into the absolute, literal *path*: it is unprotected, or an ordinary file in this card's folder.
+
+    In the card's folder the name rules of the own data tree apply, and folders named like the home's settings folders stay protected.
+    """
+    if not path.startswith("/") or "$" in path or ".." in path.split("/"):
+        return False
+    if not (is_protected_path(path) or is_control_plane_path(path)):
+        return True
+    if not _is_own_card_file(path) or _is_secret_or_memory_file(path):
+        return False
+    inside = os.path.realpath(path)[len(normalize_path(os.environ["HERMES_KANBAN_WORKSPACE"])) + 1:].split("/")
+    return _is_own_data(["card"] + inside, path) and not set(inside) & set(PROTECTED_HERMES_HOME_DIRS) and not is_skill_path(path)
+
+
 def _matches_protected_alias(raw_path: str, card_file: bool = False) -> bool:
     target = normalize_path(raw_path)
     if not target:
@@ -1870,6 +1885,262 @@ def _split_python_heredoc(command: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+class _Unread(Exception):
+    """The rest of a command is not followed."""
+
+
+_SH_VARIABLE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", re.A)
+_SH_OTHER_VALUE = re.compile(r"\$(?:[\d?!#@*$-]|\{[^{}'\"`$\\=]*\})")
+_SH_ASSIGNMENT = re.compile(r"([A-Za-z_]\w*)(\+?)=", re.A)
+_SH_REDIRECT = re.compile(r"\d*(&>>|&>|>>|>\||>&|<>|<<<|<<-|<<|<&|>|<)")
+_SH_SEPARATOR = re.compile(r"&&|\|\||\|&|[;|&]")
+_SH_QUOTED_TEXT = re.compile(r"[^\"$`\\]+")
+_SH_PLAIN_VALUE = re.compile(r"[\w./:@%+,=-]*")
+#: Words that can change a variable or the folder, or make what follows conditional, in ways that are not followed.
+_SH_UNFOLLOWED = frozenset((
+    "!", ".", "alias", "builtin", "case", "command", "coproc", "declare", "do", "done", "elif", "else", "enable", "esac", "eval", "exec",
+    "fi", "for", "function", "getopts", "if", "let", "local", "mapfile", "popd", "pushd", "read", "readarray", "readonly",
+    "select", "shopt", "source", "then", "time", "trap", "typeset", "unalias", "unset", "until", "wait", "while",
+))
+
+
+def _end_of_substitution(text: str, at: int, depth: int = 0) -> int:
+    """The index after the ``)`` that closes a ``$(`` whose body starts at *at*. It runs in its own shell, so nothing in it is followed."""
+    start = at
+    while depth < 8 and at < len(text):
+        char = text[at]
+        if char == "\\":
+            at += 2
+        elif char == "'":
+            at = text.find("'", at + 1) + 1
+            if not at:
+                break
+        elif char == '"':
+            at = _shell_quoted(text, at + 1, {}, depth + 1)[0]
+        elif char == "(":
+            at = _end_of_substitution(text, at + 1, depth + 1)
+        elif char == ")":
+            if re.search(r"#|`|<<|\bcase\b", text[start:at]) or (text[start] == "(" and re.search(r"=|\+\+|--", text[start:at])):
+                break
+            return at + 1
+        else:
+            at += 1
+    raise _Unread
+
+
+def _shell_expansion(text: str, at: int, variables: Dict[str, str], depth: int) -> Tuple[int, Optional[str]]:
+    """(end, value) of the ``$`` or backtick expansion at *at*. The value is None when it is not a variable set to plain text before."""
+    known = _SH_VARIABLE.match(text, at)
+    if known:
+        return known.end(), variables.get(known.group(1) or known.group(2))
+    other = _SH_OTHER_VALUE.match(text, at)
+    if other:
+        return other.end(), None
+    if text.startswith("$(", at):
+        return _end_of_substitution(text, at + 2, depth), None
+    raise _Unread
+
+
+def _shell_quoted(text: str, at: int, variables: Dict[str, str], depth: int = 0) -> Tuple[int, Optional[str]]:
+    """(end, value) of a double-quoted string whose text starts at *at*."""
+    value: Optional[str] = ""
+    while at < len(text):
+        char = text[at]
+        if char == '"':
+            return at + 1, value
+        if char in "$`":
+            at, part = _shell_expansion(text, at, variables, depth)
+        elif char == "\\" and text[at + 1:at + 2] and text[at + 1] in '$`"\\\n':
+            part, at = text[at + 1].strip("\n"), at + 2
+        else:
+            plain = _SH_QUOTED_TEXT.match(text, at)
+            part, at = (plain.group(), plain.end()) if plain else (char, at + 1)
+        value = None if value is None or part is None else value + part
+    raise _Unread
+
+
+def _shell_word(text: str, at: int, variables: Dict[str, str]) -> Tuple[int, Optional[str]]:
+    """(end, value) of the word at *at*. The value is None when the shell would expand it into something not known here."""
+    start, value = at, ""
+    while at < len(text) and text[at] not in " \t\n;&|()<>":
+        char = text[at]
+        if char == "'":
+            end = text.find("'", at + 1)
+            if end < 0:
+                raise _Unread
+            part, at = text[at + 1:end], end + 1
+        elif char == '"':
+            at, part = _shell_quoted(text, at + 1, variables)
+        elif char in "$`":
+            at, part = _shell_expansion(text, at, variables, 0)
+        elif char == "\\":
+            part, at = text[at + 1:at + 2].strip("\n"), at + 2
+        else:
+            part, at = None if char in "*?[]{}~" else char, at + 1
+        value = None if value is None or part is None else value + part
+    if at == start:
+        raise _Unread
+    return at, "[" if text[start:at] == "[" else value
+
+
+class _ShellPlace:
+    """What is certain about the running shell: its folder, and the variables set to plain text. ``loose`` names what only holds for the
+    rest of an ``&&`` chain."""
+
+    def __init__(self, folder: Optional[str]) -> None:
+        self.folder, self.variables, self.loose, self.followed = folder, {}, set(), True
+
+    def copy(self) -> "_ShellPlace":
+        other = _ShellPlace(self.folder)
+        other.variables, other.loose, other.followed = dict(self.variables), set(self.loose), self.followed
+        return other
+
+    def drop_loose(self) -> None:
+        for name in list(self.loose):
+            self.assign(name, None)
+        self.loose = set()
+
+    def assign(self, name: str, value: Optional[str]) -> None:
+        """Set a variable, or the folder under the name ``cd`` (None: not known)."""
+        self.loose.discard(name)
+        if name == "cd":
+            self.folder = value
+        elif value is None or not _SH_PLAIN_VALUE.fullmatch(value):
+            self.variables.pop(name, None)
+        else:
+            self.variables[name] = value
+
+    def run(self, words: List[Tuple[str, Optional[str]]], first: bool, after_or: bool) -> None:
+        """Follow one simple command of the current shell. *first*: nothing decides whether it runs."""
+        if not words or not self.followed:
+            return
+        names = [(_SH_ASSIGNMENT.match(raw), raw, value) for raw, value in words]
+        leading = next((i for i, (m, _, _) in enumerate(names) if not m), len(names))
+        verb = words[leading][1] if leading < len(words) else "export"
+        option = words[leading + 1][1] if verb == "printf" and len(words) > leading + 1 else ""  # printf -v sets a variable
+        if verb is None or verb in _SH_UNFOLLOWED or option is None or option.startswith("-v") or any(m and m.group(1) == "CDPATH" for m, _, _ in names):
+            self.folder, self.variables, self.followed = None, {}, False
+        elif verb == "export":
+            changed = [(m, value) for m, _, value in names if m]
+            for m, value in changed:
+                certain = len(changed) == 1 and not m.group(2) and not after_or and value is not None
+                self.assign(m.group(1), value[m.end():] if certain else None)
+                if certain and not first:
+                    self.loose.add(m.group(1))
+        elif verb == "cd":
+            target = words[1][1] if len(words) == 2 else None
+            if not target or target.startswith("-") or after_or or not (target.startswith("/") or self.folder):
+                self.assign("cd", None)
+                return
+            self.assign("cd", posixpath.normpath(posixpath.join(self.folder or "/", target)))
+            if not first or not os.path.isdir(self.folder or ""):
+                self.loose.add("cd")
+
+
+def _without_free_redirects(command: str, workdir: Any) -> str:
+    """*command* with each redirect that certainly writes a free file pointed at ``/dev/null``, so only the others are left to judge.
+
+    The command is followed from its start, and as soon as something in it cannot be read the rest keeps every redirect. A relative
+    path counts only below a folder the call or an earlier ``cd`` names, and a variable only when the command itself set it to plain text.
+    """
+    if re.search(r"[\r\0]", command) or _LINK_PRIMITIVE.search(command):
+        return command  # a link made here could lead a free name to another file
+    known = isinstance(workdir, str) and workdir.startswith("/") and ".." not in workdir.split("/")
+    place = _ShellPlace(posixpath.normpath(workdir) if known else None)
+    began, before, after_or = place.copy(), "", False
+    words: List[Tuple[str, Optional[str]]] = []
+    outer: List[Tuple[_ShellPlace, _ShellPlace, str, bool]] = []
+    heredocs: List[Tuple[str, bool]] = []
+    free: List[Tuple[int, int]] = []
+
+    def end(operator: str) -> None:
+        nonlocal place, began, before, after_or, words
+        if operator == "\n" and not words and before in ("&&", "||", "|", "|&"):
+            return
+        piped = before in ("|", "|&") or operator in ("|", "|&")  # each stage of a pipeline runs in its own shell
+        ran = place.copy() if piped else place
+        ran.run(words, before == "", after_or)
+        if not ran.followed:
+            place = ran
+        words = []
+        if operator == "||":
+            place.drop_loose()
+            after_or = True
+        before = operator
+        if operator in (";", "\n", "&"):
+            if operator == "&":  # the whole chain ran in its own shell
+                place = began if place.followed else place
+            place.drop_loose()
+            began, before, after_or = place.copy(), "", False
+
+    at = 0
+    try:
+        while at < len(command):
+            char = command[at]
+            redirect = _SH_REDIRECT.match(command, at)
+            separator = _SH_SEPARATOR.match(command, at)
+            if char in " \t" or command.startswith("\\\n", at):
+                at += 1 if char in " \t" else 2
+            elif char == "#":
+                newline = command.find("\n", at)
+                at = newline if newline >= 0 else len(command)
+            elif char == "\n":
+                end("\n")
+                at += 1
+                for word, tabs in heredocs:
+                    while True:
+                        stop = command.find("\n", at)
+                        line = command[at:stop if stop >= 0 else len(command)]
+                        at = stop + 1 if stop >= 0 else len(command)
+                        if (line.lstrip("\t") if tabs else line) == word:
+                            break
+                        if at >= len(command):
+                            raise _Unread
+                heredocs = []
+            elif redirect:
+                if command[at - 1:at] == "}":
+                    raise _Unread  # {name}> sets a variable
+                at = redirect.end()
+                while command[at:at + 1] in (" ", "\t"):
+                    at += 1
+                start = at
+                at, target = _shell_word(command, at, place.variables)
+                operator = redirect.group(1)
+                if operator in ("<<", "<<-"):
+                    if target is None:
+                        raise _Unread
+                    heredocs.append((target, operator == "<<-"))
+                elif operator in (">", ">>", ">|", "&>", "&>>") and target and (target.startswith("/") or place.folder):
+                    if ".." not in target.split("/") and _is_free_output(posixpath.join(place.folder or "/", target)):
+                        free.append((start, at))
+            elif separator:
+                end(separator.group())
+                at = separator.end()
+            elif char == "(":
+                if words or command.startswith("((", at):
+                    raise _Unread
+                outer.append((place, began, before, after_or))
+                place = place.copy()
+                place.loose = set()
+                began, before, after_or = place.copy(), "", False
+                at += 1
+            elif char == ")":
+                end("\n")
+                if not outer or heredocs:
+                    raise _Unread
+                place, began, before, after_or = outer.pop()
+                at += 1
+            else:
+                start = at
+                at, value = _shell_word(command, at, place.variables)
+                words.append((command[start:at], value))
+    except _Unread:
+        pass
+    for start, stop in reversed(free):
+        command = command[:start] + "/dev/null" + command[stop:]
+    return command
+
+
 def _shell_write_destinations(command: str, depth: int = 0) -> List[str]:
     """The files a shell command writes to, when statically resolvable."""
     in_python: List[str] = []
@@ -2008,7 +2279,7 @@ def extract_exec_write_destinations(tool_name: str, args: Any) -> List[str]:
         if is_python:
             destinations.extend(_python_write_destinations(text))
         else:
-            destinations.extend(_shell_write_destinations(text))
+            destinations.extend(_shell_write_destinations(_without_free_redirects(text, args.get("workdir"))))
     return _dedupe(destinations)
 
 

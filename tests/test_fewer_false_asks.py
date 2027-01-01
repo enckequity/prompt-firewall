@@ -85,9 +85,9 @@ def test_a_workspace_outside_the_board_layout_is_not_one(monkeypatch, home):
         assert _write(workspace / "a.py") != "allow", workspace
 
 
-def test_shell_writes_on_a_named_board_still_ask(monkeypatch, home):
+def test_shell_writes_whose_place_is_not_known_still_ask(monkeypatch, home):
     own = _card(monkeypatch, home)
-    for command in (f"echo x > {own}/a.py", "echo x > a.py"):
+    for command in (f"echo x > {own.parent}/t_2/a.py", "echo x > a.py"):
         assert _run(command) != "allow", command
 
 

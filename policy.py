@@ -473,6 +473,10 @@ KNOWN_TOOLS: Tuple[str, ...] = tuple(
     )
 )
 
+#: Hermes' board tools that define ``metadata``: a free-form record of what happened, saved on the card. A file it names is reported, not
+#: written. Every other parameter that names a file is still judged as one.
+_REPORT_TOOLS: Tuple[str, ...] = ("kanban_complete", "kanban_request_review")
+
 #: Argument keys that name a filesystem destination.
 _PATH_KEYS: Tuple[str, ...] = (
     "path",
@@ -524,20 +528,6 @@ _PATCH_KEYS: Tuple[str, ...] = (
     "changes",
 )
 
-#: Markers of a protected destination inside a free-form string.
-_PROTECTED_PATH_MARKERS: Tuple[str, ...] = (
-    "/.hermes/",
-    "/.codex/",
-    "/.claude/",
-    "/.gemini/",
-    "/.ssh/",
-    "/.aws/",
-    "/.gnupg/",
-    "/.kube/",
-    "/.docker/",
-    "/.config/gh/",
-)
-
 
 # --------------------------------------------------------------------------- #
 # Path normalization
@@ -564,22 +554,7 @@ def normalize_path(raw: str) -> str:
             return ""
         if not os.path.isabs(expanded):
             expanded = posixpath.join(os.getcwd(), expanded)
-        real = os.path.realpath(expanded)
-        if os.path.exists(expanded):
-            return real
-        current = expanded
-        tail: List[str] = []
-        while True:
-            parent = os.path.dirname(current)
-            if not parent or parent == current:
-                break
-            tail.append(os.path.basename(current))
-            current = parent
-            if os.path.exists(current):
-                real_parent = os.path.realpath(current)
-                rebuilt = os.path.join(real_parent, *reversed(tail))
-                return os.path.normpath(rebuilt)
-        return posixpath.normpath(expanded)
+        return os.path.realpath(expanded)
     except (OSError, ValueError, UnicodeError, UnicodeEncodeError):
         return ""
     except Exception:
@@ -756,6 +731,11 @@ def _is_own_data(parts: List[str], raw_path: str) -> bool:
         return False
     if any(p.startswith(".") or not p for p in parts):
         return False
+    # A finished card's files: Hermes keeps them per board (``kanban/attachments``, ``kanban/boards/<board>/attachments``) and only
+    # ever serves them, so they are judged by name like any other saved file. The rest of ``kanban/`` is board state.
+    store = parts[3:] if parts[:2] == ["kanban", "boards"] else parts[1:] if parts[0] == "kanban" else []
+    if len(store) > 2 and store[0] == "attachments":
+        parts = store
     first = parts[0].lower()
     if first in _OWN_DATA_DENY_DIRS or first.startswith(_OWN_DATA_DENY_PREFIXES):
         return False
@@ -2032,18 +2012,6 @@ def extract_exec_write_destinations(tool_name: str, args: Any) -> List[str]:
     return _dedupe(destinations)
 
 
-def extract_shell_write_targets(command: str) -> List[str]:
-    """Extract the files a shell command *writes* to (PF-03 / Stage 2A).
-
-    Read-only commands (``cat``, ``ls``, ``grep``) contribute nothing; only
-    the write verbs and the redirection operators are considered, and only
-    destinations that are statically resolvable are reported.
-    """
-    if not command:
-        return []
-    return _dedupe(_shell_write_destinations(command))
-
-
 def extract_target_paths(tool_name: str, args: Any) -> List[str]:
     """Best-effort extraction of the filesystem paths a tool call targets.
 
@@ -2058,6 +2026,8 @@ def extract_target_paths(tool_name: str, args: Any) -> List[str]:
             return [v for k, v in node.items() if isinstance(v, (dict, list, tuple)) and (tool_name in WRITE_TOOLS or k not in _PATH_KEYS)]
         return list(node)
 
+    if tool_name in _REPORT_TOOLS and isinstance(args, dict):
+        args = {k: v for k, v in args.items() if k != "metadata"}
     # A file tool's ``files: [{path: ...}]`` names this machine's files. In an app call the same shape is the app's own (an attachment, a repository file).
     if isinstance(args, dict):
         for node in _nested(args, children):

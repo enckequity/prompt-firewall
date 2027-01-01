@@ -216,3 +216,51 @@ def test_the_root_and_folders_above_the_data_folder_are_never_trusted(monkeypatc
     path = skill_md.format(above=data.parent, data=data)
     _registry(monkeypatch, path)
     assert str(Path(path).parent) not in pf._shipped_roots()
+
+
+# -- text a command saves to a file ---------------------------------------- #
+
+SCRIPT = "assert.ok(note.length > 1000);\nconst f = (a) => a >> 2;\n"
+
+
+@pytest.mark.parametrize("command", [
+    "cat > /tmp/t.mjs <<'E'\n" + SCRIPT + "E\nnode /tmp/t.mjs && git diff --stat",
+    "cd {own}; export PATH=/opt/node/bin:$PATH\nmkdir -p /tmp/e; cat > /tmp/e/t.mjs <<'E'\n" + SCRIPT
+    + "E\nnode /tmp/e/t.mjs\necho 'x'; node a.mjs > /tmp/a.log 2>&1; echo exit=$?",
+    "cat > /tmp/a.ts <<'A'\n" + SCRIPT + "A\ncat >> /tmp/b.py <<-\"B\"\nprint(1 > 0)\n\tB\npython3 /tmp/b.py",
+])
+def test_a_comparison_in_a_saved_script_is_not_a_redirect(monkeypatch, home, command):
+    own = _card(monkeypatch, home)
+    assert _run(command.replace("{own}", str(own))) == "allow"
+
+
+@pytest.mark.parametrize("command", [
+    # where the text is saved, and what follows it
+    "cat > {home}/config.yaml <<'E'\na: 1\nE", "cat > {home}/plugins/a.py <<'E'\nx > 1\nE",
+    "cat > {other}/a.mjs <<'E'\nx > 1\nE", "cat > {own}/out/a.mjs <<'E'\nx > 1\nE",
+    "cat > {home}/kanban/boards/pilot/board.json <<'E'\n{}\nE", "cat > {own}/.env <<'E'\nA=1\nE",
+    "cat > /tmp/a.mjs <<'E'\nx > 1\nE\necho a > {home}/config.yaml",
+    "cat > /tmp/a.mjs <<'E'\nx > 1\nE\necho a > {other}/a.txt",
+    # a full path in the text
+    "cat > /tmp/a.mjs <<'E'\necho a > {home}/config.yaml\nE", "cat > /tmp/a.mjs <<'E'\ncd {home}/plugins; echo a > a.py\nE",
+    # text a shell reads, or might
+    "cat > /tmp/a.sh <<'E'\necho a > config.yaml\nE", "cat > /tmp/a <<'E'\necho a > config.yaml\nE",
+    "cat > /tmp/a.txt <<'E'\necho a > config.yaml\nE\nbash /tmp/a.txt", "cat > /tmp/a.txt <<'E'\necho a > config.yaml\nE\n. /tmp/a.txt",
+    "cat > /tmp/a.txt <<'E'\necho a > config.yaml\nE\n/tmp/a.txt", "cat > /tmp/a.txt <<'E'\necho a > config.yaml\nE\n$X /tmp/a.txt",
+    "cat > /tmp/a.txt <<'E'\n#!/bin/sh\necho a > config.yaml\nE", "cat > /tmp/a.txt <<E\n$(echo a > config.yaml)\nE",
+    "cat > /tmp/a.txt <<'E'\necho a > config.yaml\n", "cat <<'E' | sh\necho a > config.yaml\nE",
+])
+def test_protected_writes_around_saved_text_still_ask(monkeypatch, home, command):
+    own = _card(monkeypatch, home)
+    (own.parent / "t_2").mkdir()
+    (own / "out").symlink_to(home)
+    for name, path in (("home", home), ("own", own), ("other", own.parent / "t_2")):
+        command = command.replace("{" + name + "}", str(path))
+    assert _run(command) != "allow"
+
+
+def test_saved_text_is_split_in_linear_time():
+    began = time.monotonic()
+    for text in ("cat > a.b <<'E'\nE\n" * 5000, "cat > a.b <<'E'\n" * 5000, "cat > " + "a" * 60000, ";" * 60000, "a/" * 30000):
+        policy._split_saved_heredocs(text)
+    assert time.monotonic() - began < 3

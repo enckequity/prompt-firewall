@@ -44,6 +44,27 @@ def _run(command):
 
 # -- a card's own workspace on a named board ------------------------------- #
 
+def test_a_source_folder_named_auth_is_ordinary_code(monkeypatch, home):
+    own = _card(monkeypatch, home)
+    for path in ("repo/apps/auth/src/components/Page.tsx", "repo/apps/auth/package.json", "repo/src/auth/index.ts"):
+        assert _write(own / path) == "allow", path
+        assert _write(own / path, "patch") == "allow", path
+
+
+def test_an_auth_folder_still_protects_the_files_named_like_credentials(monkeypatch, home):
+    own = _card(monkeypatch, home)
+    for path in ("repo/apps/auth/auth.json", "repo/apps/auth/.env", "repo/apps/auth/token.json", "repo/apps/auth/certs/server.pem",
+                 "repo/apps/auth/secrets/a.txt", "repo/apps/auth/.ssh/config", "repo/apps/auth/SOUL.md", "repo/apps/auth",
+                 "repo/auth.json", "repo/auth-data/a.txt", "repo/auth_store/a.txt", "repo/oauth/a.txt", "repo/Auth/a.txt"):
+        assert _write(own / path) != "allow", path
+
+
+def test_an_auth_folder_outside_the_cards_workspace_still_asks(monkeypatch, home):
+    _card(monkeypatch, home)
+    for path in (home / "auth/a.txt", home / "profiles/other/auth/a.txt", home / "kanban/boards/pilot/workspaces/t_2/auth/a.txt"):
+        assert _write(path) != "allow", str(path)
+
+
 def test_file_tools_edit_the_cards_own_workspace(monkeypatch, home):
     own = _card(monkeypatch, home)
     assert _write(own / "repo/deploy/test_paths.py") == "allow"

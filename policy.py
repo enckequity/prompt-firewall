@@ -795,6 +795,8 @@ def _is_secret_or_memory_file(path: str) -> bool:
     """True when *path*, inside this card's workspace, is named like a credential or memory file."""
     real = os.path.realpath(path)
     inside = real[len(normalize_path(os.environ.get("HERMES_KANBAN_WORKSPACE", ""))) + 1:].split("/")
+    # A source folder named exactly ``auth`` (``apps/auth``) says nothing about the files in it; each is judged by its own name.
+    inside = [part for part in inside[:-1] if part != "auth"] + inside[-1:]
     memory = {name.lower() for name in PROTECTED_HERMES_HOME_FILES}
     return any(marker in real for marker in CREDENTIAL_DIR_MARKERS) or any(
         _OWN_DATA_DENY_FILE.search(part) or part.lower() in memory for part in inside)
